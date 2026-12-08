@@ -54,6 +54,22 @@ $Name     = if ($Kind -eq 'uhd') { "$env:COMPUTERNAME-4K" } else { $env:COMPUTER
 New-Item -ItemType Directory -Force -Path $Dir, $Work, "$Dir\app", "$Dir\logs" | Out-Null
 # an older install runs as SYSTEM and holds its files open: stop it first (it is re-created below)
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName $TaskName }
+
+# Rights: SYSTEM + Administrators full; LOCAL SERVICE (S-1-5-19) read + run everywhere (incl. run*.ps1 with the key),
+# write only in app\ (its program, for updates), work*\ and logs\. ffmpeg stays read-only for it: this script runs
+# ffmpeg as administrator. Only the top folder holds explicit rights; everything below INHERITS them (icacls /reset),
+# because "/inheritance:r ... /T" leaves every file with an empty permission list that nobody can read (0.7.2 bug).
+# Leftovers of an older install are owned by SYSTEM, so Administrators take them over first.
+function Set-WorkerRights {
+    takeown /A /R /F $Dir 2>&1 | Out-Null
+    icacls $Dir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' /C /Q | Out-Null
+    icacls "$Dir\*" /reset /T /C /Q | Out-Null
+    foreach ($w in @(Get-ChildItem $Dir -Directory | Where-Object { $_.Name -eq 'app' -or $_.Name -eq 'logs' -or $_.Name -like 'work*' })) {
+        icacls $w.FullName /grant '*S-1-5-19:(OI)(CI)M' /C /Q | Out-Null
+    }
+}
+# repair first, so an install broken by 0.7.2 (unreadable ffmpeg/python files) can run its checks below
+Set-WorkerRights
 if ($Kind -eq 'uhd') {
     $free = (Get-PSDrive ($Dir.Substring(0, 1))).Free / 1GB
     Write-Host ("Free space on {0}: {1:N0} GB (a 4K movie needs up to ~2x its size while it is worked on)" -f $Dir.Substring(0, 2), $free)
@@ -187,12 +203,12 @@ foreach ($kv in @{ '__DIR__' = $Dir; '__SERVER__' = $Server; '__SOURCE__' = $Sou
 }
 Set-Content -Path "$Dir\run$sfx.ps1" -Value $runner -Encoding UTF8
 
-# Rights: SYSTEM + Administrators full; LOCAL SERVICE (S-1-5-19) read + run everywhere (incl. run*.ps1 with the key),
-# write only in app\ (its program, for updates), work*\ and logs\. ffmpeg stays read-only for it: this script
-# runs ffmpeg as administrator. Applied to every file so an older install's leftovers get the same rights.
-icacls $Dir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' /T /C /Q | Out-Null
-foreach ($w in @("$Dir\app", "$Dir\logs", $Work)) {
-    icacls $w /grant '*S-1-5-19:(OI)(CI)M' /T /C /Q | Out-Null
+# again, now that every file is in place (see Set-WorkerRights above); then check LOCAL SERVICE can really read them
+Set-WorkerRights
+foreach ($f in @("$Dir\run$sfx.ps1", "$Dir\app\leanarr_worker.py", $ffmpeg)) {
+    $ok = (Get-Acl $f).Access | Where-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-19' -and
+                                                ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ReadAndExecute) -eq [Security.AccessControl.FileSystemRights]::ReadAndExecute }
+    if (-not $ok) { throw "LOCAL SERVICE cannot read $f; the worker would not start." }
 }
 
 $action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Dir\run$sfx.ps1`""

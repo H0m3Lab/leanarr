@@ -26,7 +26,7 @@ import argparse, base64, datetime as dt, hmac, html, ipaddress, json, math, os, 
 import urllib.error, urllib.parse, urllib.request, http.cookiejar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.7.2"
+VERSION = "0.7.3"
 
 
 def env(name, default):

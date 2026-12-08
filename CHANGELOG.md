@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-08
+
+### Fixed
+- Windows worker installer: the 0.7.2 installer left every file under the install folder with an empty permission
+  list (`icacls /inheritance:r ... /T`), so the LOCAL SERVICE task could not read its runner, Python program or
+  ffmpeg and stopped at once (task result 1, no log), and a second run failed because even administrators could not
+  run ffmpeg. Now only the top folder holds explicit rights and everything below inherits them; leftovers of an older
+  SYSTEM install are taken over first; the installer repairs a broken install before its checks and refuses to
+  finish if LOCAL SERVICE still cannot read the runner, the worker program or ffmpeg.
+  **Upgrade:** a worker installed with 0.7.2: run the `/worker-setup` command again (it repairs the folder).
+
 ## [0.7.2] - 2026-12-08
 
 ### Security
