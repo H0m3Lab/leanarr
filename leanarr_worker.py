@@ -15,9 +15,9 @@ Options: --name (default: computer name), --work-dir, --ffmpeg/--ffprobe (paths)
 Only the Python standard library + ffmpeg are needed (Windows: an ffmpeg build with NVENC,
 e.g. the gyan.dev "full" build).
 """
-import argparse, http.client, json, os, platform, shlex, shutil, subprocess, sys, tempfile, time, urllib.parse
+import argparse, http.client, json, os, platform, re, shlex, shutil, subprocess, sys, tempfile, time, urllib.parse
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 
 LOG_FILE = None
@@ -100,6 +100,48 @@ class Server:
         return r.status, (json.loads(text) if text else {})
 
 
+# Encoder options the "extra options" settings may use. Each takes exactly one value. Anything else (inputs,
+# outputs, filters, -attach, -dump_attachment, ...) is refused, so a setting can never read or write other files.
+# Copy of the server's list in leanarr.py: checked again here so a wrong or forged server answer cannot add other
+# ffmpeg options.
+EXTRA_OPTIONS = {
+    "-tune", "-rc", "-b:v", "-maxrate", "-minrate", "-bufsize", "-spatial-aq", "-temporal-aq", "-aq-strength",
+    "-rc-lookahead", "-bf", "-b_ref_mode", "-refs", "-g", "-keyint_min", "-multipass", "-qmin", "-qmax",
+    "-nonref_p", "-weighted_pred", "-profile:v", "-level", "-tier", "-x265-params",
+}
+# x265-params keys that name files; refused along with any value containing a path character
+X265_FILE_KEYS = ("csv", "analysis", "qpfile", "zonefile", "scaling-list", "lambda-file", "recon", "dolby-vision-rpu",
+                  "dhdr10-info", "film-grain", "aom-film-grain")
+
+
+def extra_problem(text):
+    """None if the extra ffmpeg options are safe to use, else why not."""
+    try:
+        words = shlex.split(text or "")
+    except ValueError:
+        return "unbalanced quotes"
+    if len(words) % 2:
+        return "every option needs exactly one value"
+    for opt, val in zip(words[::2], words[1::2]):
+        if opt not in EXTRA_OPTIONS:
+            return f"option {opt} is not allowed (allowed: {' '.join(sorted(EXTRA_OPTIONS))})"
+        if val.startswith("-") and not re.fullmatch(r"-\d+(\.\d+)?", val):
+            return f"{opt} needs a value"
+        if any(ch in val for ch in "/\\\n\r\0"):
+            return f"{opt}: value must not contain a path"
+        if opt == "-x265-params" and any(k.strip().lower().startswith(X265_FILE_KEYS)
+                                         for k in re.split(r"[:=]", val)[::2]):
+            return "-x265-params: options that read or write files are not allowed"
+    return None
+
+
+def worker_extra(text):
+    problem = extra_problem(text)
+    if problem:
+        raise RuntimeError(f"server sent unsafe extra encoder options ({problem})")
+    return shlex.split(text or "")
+
+
 def build_cmd(ffmpeg, src, dst, job, kind):
     ten = "10" in (job.get("pix_fmt") or "")
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
@@ -113,12 +155,12 @@ def build_cmd(ffmpeg, src, dst, job, kind):
         s = job["nvenc"]
         cmd += ["-c:v:0", "hevc_nvenc", "-preset", s["preset"], "-cq", str(s["cq"]),
                 "-pix_fmt", "p010le" if ten else "yuv420p", "-profile:v", "main10" if ten else "main"]
-        cmd += shlex.split(s.get("extra") or "")
+        cmd += worker_extra(s.get("extra"))
     else:
         s = job["x265"]
         cmd += ["-c:v:0", "libx265", "-preset", s["preset"], "-crf", str(s["crf"]), "-x265-params", "log-level=error",
                 "-pix_fmt", "yuv420p10le" if ten else "yuv420p"]
-        cmd += shlex.split(s.get("extra") or "")
+        cmd += worker_extra(s.get("extra"))
     return cmd + ["-max_muxing_queue_size", "4096", dst]
 
 

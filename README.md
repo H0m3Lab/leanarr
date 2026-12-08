@@ -93,6 +93,8 @@ Status page: `http://<host>:8282` (also `/report.json`).
 | `QBIT_URL`, `QBIT_USER`, `QBIT_PASSWORD` | | qBittorrent WebUI (4.x and 5.x) |
 | `SONARR_URL`, `SONARR_API_KEY`, `RADARR_URL`, `RADARR_API_KEY` | | for the rescan after a replacement |
 | `LEANARR_DB`, `LEANARR_WORK_DIR`, `LEANARR_PORT` | `/config/leanarr.db`, `/work`, `8282` | storage / port |
+| `LEANARR_UI_PASSWORD` | | password for the web UI (any user name). Recommended. Without it the UI has no login: keep it on your home network |
+| `LEANARR_ALLOWED_HOSTS` | | without a UI password: extra host names the UI may be opened under (IP addresses and `localhost` always work) |
 
 **Seeding rules** (used only when releasing seeds) live in `seed_rules.json` next to the database
 (`/config/seed_rules.json`, or set `LEANARR_SEED_RULES` to another path). One entry per tracker: the tracker
@@ -105,6 +107,12 @@ Without the file, Leanarr never releases anything.
 Otherwise the torrent protection can't recognise the files.
 
 Most of these can also be changed live on the **Settings** page (`/settings`), stored in the database.
+The "extra options" settings accept only encoder tuning options (`-tune`, `-rc`, `-b:v`, `-x265-params`, ...), each
+with one value; anything that names a file is refused, on the server and again on each worker.
+
+**Security:** set `LEANARR_UI_PASSWORD`. Without it anyone on your network can change the settings, and
+`/worker-setup` does not show the worker key (copy it from `.env`). Never expose port 8282 to the internet: the
+worker API is plain HTTP.
 
 ## Remote workers (optional)
 

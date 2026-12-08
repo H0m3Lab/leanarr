@@ -94,6 +94,10 @@ CHANGELOG line.
 ## Security
 
 - The worker API requires `LEANARR_WORKER_TOKEN`. Do not add unauthenticated write endpoints.
+- Web UI routes go through `Web.ui_ok()` (login when `LEANARR_UI_PASSWORD` is set, else IP/known-host only against
+  DNS rebinding); form posts also need `same_origin()`. The worker token is only shown behind a UI password.
+- Extra encoder options pass `extra_problem()` (option allowlist `EXTRA_OPTIONS`) on save, before use, and again in
+  the worker. Keep both copies of the list equal.
 - No real tracker names, hosts, keys, or paths in code, tests, or docs; examples use placeholders.
 
 ## Releases

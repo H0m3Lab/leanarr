@@ -22,11 +22,11 @@ Run:  python3 leanarr.py            (daemon: web UI + API + scanner + local work
       python3 leanarr.py --once     (one scan + shrink everything eligible now with the local worker)
 Environment variables give the defaults; the settings page overrides them (stored in the DB).
 """
-import argparse, datetime as dt, html, json, os, re, shlex, shutil, sqlite3, subprocess, threading, time
+import argparse, base64, datetime as dt, hmac, html, ipaddress, json, os, re, shlex, shutil, sqlite3, subprocess, threading, time
 import urllib.error, urllib.parse, urllib.request, http.cookiejar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 
 def env(name, default):
@@ -43,6 +43,10 @@ CONFIG = {
     "settle_minutes": int(env("LEANARR_SETTLE_MINUTES", "60")),
     "port": int(env("LEANARR_PORT", "8282")),
     "worker_token": env("LEANARR_WORKER_TOKEN", ""),
+    "ui_password": env("LEANARR_UI_PASSWORD", ""),
+    # extra host names the web UI may be opened under when no UI password is set (IP addresses and localhost
+    # always work); any other name is refused, so a DNS-rebinding page cannot reach the UI
+    "allowed_hosts": [h.strip().lower() for h in env("LEANARR_ALLOWED_HOSTS", "").split(",") if h.strip()],
     "qbit_url": env("QBIT_URL", "http://qbittorrent:8080").rstrip("/"),
     "qbit_user": env("QBIT_USER", ""),
     "qbit_password": env("QBIT_PASSWORD", ""),
@@ -204,6 +208,60 @@ def S(key):
 
 def S_bool(key):
     return str(S(key)).lower() in ("true", "1", "yes", "on")
+
+
+def host_match(host, rule_host):
+    """True if host is rule_host or a sub-domain of it (never just a name that ends the same)."""
+    host, rule_host = host.lower().rstrip("."), rule_host.lower().rstrip(".")
+    return host == rule_host or host.endswith("." + rule_host)
+
+
+# Encoder options the "extra options" settings may use. Each takes exactly one value. Anything else (inputs,
+# outputs, filters, -attach, -dump_attachment, ...) is refused, so a setting can never read or write other files.
+# Keep this list equal to EXTRA_OPTIONS in leanarr_worker.py (the worker checks again before it runs ffmpeg).
+EXTRA_OPTIONS = {
+    "-tune", "-rc", "-b:v", "-maxrate", "-minrate", "-bufsize", "-spatial-aq", "-temporal-aq", "-aq-strength",
+    "-rc-lookahead", "-bf", "-b_ref_mode", "-refs", "-g", "-keyint_min", "-multipass", "-qmin", "-qmax",
+    "-nonref_p", "-weighted_pred", "-profile:v", "-level", "-tier", "-x265-params",
+}
+# x265-params keys that name files; refused along with any value containing a path character
+X265_FILE_KEYS = ("csv", "analysis", "qpfile", "zonefile", "scaling-list", "lambda-file", "recon", "dolby-vision-rpu",
+                  "dhdr10-info", "film-grain", "aom-film-grain")
+
+
+def extra_problem(text):
+    """None if the extra ffmpeg options are safe to use, else why not."""
+    try:
+        words = shlex.split(text or "")
+    except ValueError:
+        return "unbalanced quotes"
+    if len(words) % 2:
+        return "every option needs exactly one value"
+    for opt, val in zip(words[::2], words[1::2]):
+        if opt not in EXTRA_OPTIONS:
+            return f"option {opt} is not allowed (allowed: {' '.join(sorted(EXTRA_OPTIONS))})"
+        if val.startswith("-") and not re.fullmatch(r"-\d+(\.\d+)?", val):
+            return f"{opt} needs a value"
+        if any(ch in val for ch in "/\\\n\r\0"):
+            return f"{opt}: value must not contain a path"
+        if opt == "-x265-params" and any(k.strip().lower().startswith(X265_FILE_KEYS)
+                                         for k in re.split(r"[:=]", val)[::2]):
+            return "-x265-params: options that read or write files are not allowed"
+    return None
+
+
+def checked_extra(key):
+    """The setting's text if it passes extra_problem(), else empty (sent to remote workers)."""
+    return "" if extra_problem(S(key)) else (S(key) or "")
+
+
+def safe_extra(text):
+    """The extra options as an argument list, or none at all if they fail the check."""
+    problem = extra_problem(text)
+    if problem:
+        log(f"extra encoder options ignored ({problem})")
+        return []
+    return shlex.split(text or "")
 
 
 def log(msg):
@@ -463,7 +521,7 @@ def release_finished_seeds():
             continue
         hosts = [urllib.parse.urlparse(x["url"]).hostname or "" for x in qb.get("/api/v2/torrents/trackers?hash=" + t["hash"])
                  if not x["url"].startswith("**")]
-        name, rule = next(((n, r) for n, r in SEED_RULES.items() if any(h.endswith(rh) for h in hosts for rh in r["hosts"])), (None, None))
+        name, rule = next(((n, r) for n, r in SEED_RULES.items() if any(host_match(h, rh) for h in hosts for rh in r["hosts"])), (None, None))
         if not rule:
             continue
         videos = [f for f in qb.get("/api/v2/torrents/files?hash=" + t["hash"]) if VIDEO_EXT.search(f["name"])]
@@ -649,7 +707,7 @@ def x265_cmd(src, dst, row, info):
             + stream_args(info, ten)
             + ["-c:v:0", "libx265", "-preset", S("x265_preset"), "-crf", str(S("x265_crf")),
                "-x265-params", "log-level=error", "-pix_fmt", "yuv420p10le" if ten else "yuv420p"]
-            + shlex.split(S("x265_extra") or "") + ["-max_muxing_queue_size", "4096", dst])
+            + safe_extra(S("x265_extra")) + ["-max_muxing_queue_size", "4096", dst])
 
 
 def verify(row, out_path):
@@ -748,6 +806,17 @@ def finalize(row, tmp, t0, who):
             if os.path.getsize(part) != os.path.getsize(tmp):
                 os.remove(part)
                 return "failed: copy to library incomplete"
+        # the copy above takes minutes: check seeding and the original once more, right before the replace
+        try:
+            if os.path.normpath(src) in torrent_files():
+                os.remove(part)
+                return "protected: became used by a torrent during the copy"
+        except Exception as e:
+            os.remove(part)
+            return f"protected: qBittorrent check failed before replace ({e})"
+        if os.stat(src).st_mtime != row["mtime"]:
+            os.remove(part)
+            return "skip: original changed during the copy"
         os.replace(part, final)
         if final != src:
             os.remove(src)
@@ -1323,8 +1392,8 @@ def claim(worker_name, kind):
             subs = [s.get("codec_name") for s in info["streams"] if s.get("codec_type") == "subtitle"]
             job = {"id": row["id"], "name": os.path.basename(row["path"]), "size": row["size"],
                    "duration": row["duration"], "pix_fmt": row["pix_fmt"], "subtitle_codecs": subs, "kind": kind,
-                   "nvenc": {"cq": S("nvenc_cq"), "preset": S("nvenc_preset"), "extra": S("nvenc_extra")},
-                   "x265": {"crf": S("x265_crf"), "preset": S("x265_preset"), "extra": S("x265_extra")}}
+                   "nvenc": {"cq": S("nvenc_cq"), "preset": S("nvenc_preset"), "extra": checked_extra("nvenc_extra")},
+                   "x265": {"crf": S("x265_crf"), "preset": S("x265_preset"), "extra": checked_extra("x265_extra")}}
             log(f"CLAIMED by {worker_name} ({kind}): {row['path']} ({gb(row['size'])})")
             return job, None
     return None, "nothing eligible right now"
@@ -1435,11 +1504,16 @@ def worker_setup_page(host):
     if not CONFIG["worker_token"]:
         return page("Add a GPU worker", "<h1>Add a GPU worker</h1><div class='warn'>Remote workers are off: "
                     "set LEANARR_WORKER_TOKEN on the server first.</div>")
+    # the token guards the whole worker API: only show it when the page itself is behind a login
+    token = CONFIG["worker_token"] if CONFIG["ui_password"] else "PASTE-LEANARR_WORKER_TOKEN-HERE"
     cmd = (f"$s = Invoke-RestMethod {server}/download/Setup-LeanarrWorker.ps1; "
-           f"& ([scriptblock]::Create($s)) -Server '{server}' -Token '{CONFIG['worker_token']}'")
+           f"& ([scriptblock]::Create($s)) -Server '{server}' -Token '{token}'")
     cmd_uhd = cmd + " -Kind uhd"
+    token_note = "" if CONFIG["ui_password"] else (
+        "<div class='warn'>The worker key is not shown because this page has no login (LEANARR_UI_PASSWORD). "
+        "Replace PASTE-LEANARR_WORKER_TOKEN-HERE with LEANARR_WORKER_TOKEN from the server's .env file.</div>")
     esc = html.escape
-    body = f"""<h1>Add a GPU worker</h1>
+    body = f"""<h1>Add a GPU worker</h1>{token_note}
 <p>Do this <b>on the PC with the NVIDIA graphics card</b>. It takes about 5 minutes and needs the internet once
 (it downloads Python and ffmpeg). Afterwards the PC helps shrink videos in the background; nothing else changes on it.</p>
 <div class='row card'><b>1. Open an administrator terminal</b><br>
@@ -1499,10 +1573,9 @@ def save_settings(form):
                 if v and not re.fullmatch(r"[a-z]{2,3}(,[a-z]{2,3})*", v):
                     errors.append(f"{label}: use language codes like eng or eng,jpn"); continue
             if key.endswith("_extra"):
-                try:
-                    shlex.split(v)
-                except ValueError:
-                    errors.append(f"{label}: unbalanced quotes"); continue
+                problem = extra_problem(v)
+                if problem:
+                    errors.append(f"{label}: {problem}"); continue
             c.execute("insert into settings(key,value) values(?,?) on conflict(key) do update set value=excluded.value", (key, v))
     reclassify_all()
     log("settings saved" + (f" (with errors: {'; '.join(errors)})" if errors else ""))
@@ -1526,16 +1599,53 @@ class Web(BaseHTTPRequestHandler):
 
     def authed(self):
         tok = CONFIG["worker_token"]
-        if not tok or self.headers.get("X-Leanarr-Token") != tok:
+        if not tok or not hmac.compare_digest(self.headers.get("X-Leanarr-Token", "").encode(), tok.encode()):
             self.send(403, "worker token missing or wrong")
             return False
         return True
+
+    def ui_ok(self):
+        """Web UI pages: a login when LEANARR_UI_PASSWORD is set, else only under a known host name."""
+        pw = CONFIG["ui_password"]
+        if pw:
+            got = self.headers.get("Authorization", "")
+            if got.startswith("Basic "):
+                try:
+                    if hmac.compare_digest(base64.b64decode(got[6:]).decode("utf-8", "replace").split(":", 1)[-1]
+                                           .encode(), pw.encode()):
+                        return True
+                except ValueError:
+                    pass
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="Leanarr"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+        host = urllib.parse.urlsplit("//" + (self.headers.get("Host") or "")).hostname or ""
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            pass
+        if host == "localhost" or host in CONFIG["allowed_hosts"]:
+            return True
+        self.send(403, f"unknown host name {host!r}: open Leanarr by IP address, or add the name to "
+                       "LEANARR_ALLOWED_HOSTS (or set LEANARR_UI_PASSWORD)")
+        return False
+
+    def same_origin(self):
+        """Refuse form posts that come from another site."""
+        src = self.headers.get("Origin") or self.headers.get("Referer") or ""
+        return bool(src) and urllib.parse.urlsplit(src).netloc == self.headers.get("Host", "")
 
     def read_json(self):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}")
 
     def do_GET(self):
+        if self.path in ("/", "/index.html", "/settings", "/worker-setup") or self.path.startswith("/report.json"):
+            if not self.ui_ok():
+                return
         if self.path in ("/", "/index.html"):
             return self.send(200, status_page(), "text/html; charset=utf-8")
         if self.path == "/settings":
@@ -1578,6 +1688,10 @@ class Web(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/settings":
+            if not self.ui_ok():
+                return
+            if not self.same_origin():
+                return self.send(403, "cross-site request refused")
             n = int(self.headers.get("Content-Length") or 0)
             form = urllib.parse.parse_qs(self.rfile.read(n).decode(), keep_blank_values=True)
             return self.send(200, settings_page(save_settings(form)), "text/html; charset=utf-8")

@@ -6,7 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-08
+
+### Security
+- `/worker-setup` showed the worker key to anyone who could open the page, and `POST /settings` worked without any
+  check, so anyone on the network could take worker jobs or switch off the seeding protection. New
+  `LEANARR_UI_PASSWORD` puts the whole web UI (status page, settings, worker setup, `report.json`) behind a login;
+  without it the worker key is no longer shown, and the UI only answers under an IP address, `localhost` or a name
+  in the new `LEANARR_ALLOWED_HOSTS` (blocks DNS rebinding). Settings changes must come from Leanarr's own page.
+- The "extra options" settings could carry any ffmpeg option (other inputs, outputs, attachments), which a remote
+  worker would run. They now accept only an allowlist of encoder options with one value each and nothing that names
+  a file; the worker checks again before running ffmpeg.
+- The worker key is compared in constant time.
+
 ### Fixed
+- The seeding check before a replace ran before the (minutes long) copy into the library; it now runs again right
+  before the original is replaced.
+- A seed rule for `tracker.example.com` also matched `evil-tracker.example.com`; host names now match exactly or
+  as a sub-domain.
 - Finished shrinks disappeared from the totals: the next library scan saw the new (smaller) file, judged it again
   ("already hevc") and overwrote its 'done' record with the original size. The scan now keeps the record of a file
   Leanarr wrote itself.
