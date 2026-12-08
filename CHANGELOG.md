@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-08
+
+### Added
+- 4K bitrate floor `LEANARR_UHD_MIN_SHARE` (default `0.33`): a 4K result never goes below this share of the
+  original's video bitrate. VMAF alone let remuxes drop to about 1/8 of their bitrate (e.g. 80 -> 10 Mbps), which
+  is where banding and lost grain show on a large screen even when VMAF says 98. When the quality target is met
+  under the floor, the CRF search keeps lowering the CRF (estimated step, at most 4 per round, down to CRF 4); if
+  the floor is still not reached the original stays (`kept`). The server checks the finished picture against the
+  floor again itself, so it never relies on the worker.
+- 4K jobs only go to workers 0.7.1 or newer (older ones don't know the floor); restart an old worker to update it.
+
 ## [0.7.0] - 2026-12-08
 
 ### Security

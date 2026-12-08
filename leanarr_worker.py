@@ -15,9 +15,9 @@ Options: --name (default: computer name), --work-dir, --ffmpeg/--ffprobe (paths)
 Only the Python standard library + ffmpeg are needed (Windows: an ffmpeg build with NVENC,
 e.g. the gyan.dev "full" build).
 """
-import argparse, http.client, json, os, platform, re, shlex, shutil, subprocess, sys, tempfile, time, urllib.parse
+import argparse, http.client, json, math, os, platform, re, shlex, shutil, subprocess, sys, tempfile, time, urllib.parse
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 
 
 LOG_FILE = None
@@ -223,6 +223,23 @@ def ff(args, cmd, timeout=None, cwd=None):
     return p
 
 
+FLOOR_CRF = 4   # same as UHD_FLOOR_CRF in leanarr.py
+
+
+def next_crf(crf, scores, mbps, plan):
+    """Same CRF search step as next_uhd_crf() in leanarr.py: (chosen_crf, next_crf, why_not)."""
+    floor = plan.get("floor_mbps") or 0
+    if min(scores) < plan["vmaf"]:
+        nxt = crf - 2
+        return None, (nxt if nxt >= min(plan["crf_min"], crf) else None), \
+            f"quality target VMAF {plan['vmaf']:g} not reached even at CRF {crf}"
+    if mbps >= floor:
+        return crf, None, None
+    nxt = max(FLOOR_CRF, crf - min(4, max(1, math.ceil(6 * math.log2(floor / max(mbps, 0.1))))))
+    return None, (nxt if nxt < crf else None), \
+        f"bitrate floor {floor:.0f} Mbps not reached even at CRF {crf} (~{mbps:.0f} Mbps)"
+
+
 def x265_args(crf, plan):
     # -dolbyvision 0: ffmpeg 7+ would copy the source's Dolby Vision data into the encode by itself; the server adds
     # it afterwards with dovi_tool, so the picture we upload must be plain HDR10
@@ -289,8 +306,8 @@ def run_uhd(srv, job, args):
         t0 = time.time()
         srv.download(jid, src)
         tell(None, f"downloaded in {time.time() - t0:.0f} s, testing quality (CRF {plan['crf_start']} down to {plan['crf_min']})")
-        length, crf, chosen, scores = plan["length"], plan["crf_start"], None, []
-        while crf >= plan["crf_min"]:
+        length, crf, chosen, scores, why = plan["length"], plan["crf_start"], None, [], None
+        while crf is not None and crf >= FLOOR_CRF:
             scores, size = [], 0
             for i, t in enumerate(plan["samples"]):
                 tell(f"4K: test CRF {crf}, sample {i + 1} of {len(plan['samples'])}")
@@ -303,15 +320,16 @@ def run_uhd(srv, job, args):
                     raise RuntimeError(f"VMAF compared only {frames} frames of a {length:.0f} s sample")
                 scores.append(round(mean, 2))
             mbps = size * 8 / (len(plan["samples"]) * length) / 1e6
-            tell(None, f"4K test CRF {crf}: VMAF {min(scores)}-{max(scores)} (target {plan['vmaf']:g}), video ~{mbps:.0f} Mbps")
-            if min(scores) >= plan["vmaf"]:
-                chosen, est = crf, int(mbps * 1e6 / 8 * plan["duration"])
+            tell(None, f"4K test CRF {crf}: VMAF {min(scores)}-{max(scores)} (target {plan['vmaf']:g}), video ~{mbps:.0f} Mbps"
+                       f" (floor {plan.get('floor_mbps') or 0:.0f})")
+            chosen, crf, why = next_crf(crf, scores, mbps, plan)
+            if chosen is not None:
+                est = int(mbps * 1e6 / 8 * plan["duration"])
                 break
-            crf -= 2
         if chosen is None:
-            srv.call("POST", f"/api/worker/report/{jid}", {"result": f"kept: quality target VMAF {plan['vmaf']:g} not "
-                                                                     f"reached even at CRF {plan['crf_min']} (samples {scores})"})
-            log(f"job {jid}: kept (quality target not reached)")
+            why = why or f"quality target VMAF {plan['vmaf']:g} not reached even at CRF {plan['crf_min']}"
+            srv.call("POST", f"/api/worker/report/{jid}", {"result": f"kept: {why} (samples {scores})"})
+            log(f"job {jid}: kept ({why})")
             return
         whole = est + plan["nonvideo"]
         if whole > plan["size"] * (1 - plan["min_saving"]):

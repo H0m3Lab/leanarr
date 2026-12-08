@@ -22,11 +22,11 @@ Run:  python3 leanarr.py            (daemon: web UI + API + scanner + local work
       python3 leanarr.py --once     (one scan + shrink everything eligible now with the local worker)
 Environment variables give the defaults; the settings page overrides them (stored in the DB).
 """
-import argparse, base64, datetime as dt, hmac, html, ipaddress, json, os, re, shlex, shutil, sqlite3, subprocess, threading, time
+import argparse, base64, datetime as dt, hmac, html, ipaddress, json, math, os, re, shlex, shutil, sqlite3, subprocess, threading, time
 import urllib.error, urllib.parse, urllib.request, http.cookiejar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 
 
 def env(name, default):
@@ -125,6 +125,10 @@ SETTINGS = {
     "uhd_vmaf": (env("LEANARR_UHD_VMAF", "95"), "float:80:100", "4K: minimum quality (VMAF 4K)",
                  "95 = no visible difference for most people on a TV. Checked on test samples before the encode "
                  "and again on the finished file; below it the original stays."),
+    "uhd_min_share": (env("LEANARR_UHD_MIN_SHARE", "0.33"), "float:0:0.9", "4K: bitrate floor (share of the original)",
+                      "The new picture never goes below this share of the original's video bitrate (0.33 = a third; "
+                      "0 = off). When the quality target is met at a lower bitrate, Leanarr lowers the CRF until the "
+                      "samples reach the floor; a finished file under it is not used and the original stays."),
     "uhd_crf_start": (env("LEANARR_UHD_CRF_START", "20"), "int:10:30", "4K: first x265 CRF to try",
                       "Leanarr tries this, then 2 lower (better) at a time down to the minimum, until the samples "
                       "reach the quality target."),
@@ -141,6 +145,32 @@ SETTINGS = {
 DOLBY_CODECS = ("ac3", "eac3", "truehd")
 UHD_WIDTH = 3000
 UHD_LEASE = 3 * 24 * 3600   # 4K worker jobs; every progress report extends it
+UHD_MIN_WORKER = (0, 7, 1)  # first worker version that knows the bitrate floor
+UHD_FLOOR_CRF = 4           # lowest CRF the bitrate floor may push a 4K encode to
+
+
+def version_tuple(v):
+    try:
+        return tuple(int(x) for x in str(v).split(".")[:3])
+    except ValueError:
+        return (0,)
+
+
+def next_uhd_crf(crf, scores, mbps, plan):
+    """CRF search step for 4K samples: (chosen_crf, next_crf, why_not). The quality target is tried from crf_start
+    down to crf_min in steps of 2; once it is met, a sample bitrate under the floor jumps the CRF down by the
+    estimated amount (x265: about 6 CRF = twice the bitrate; at most 4 per step so it does not overshoot far),
+    as far as UHD_FLOOR_CRF."""
+    floor = plan.get("floor_mbps") or 0
+    if min(scores) < plan["vmaf"]:
+        nxt = crf - 2
+        return None, (nxt if nxt >= min(plan["crf_min"], crf) else None), \
+            f"quality target VMAF {plan['vmaf']:g} not reached even at CRF {crf}"
+    if mbps >= floor:
+        return crf, None, None
+    nxt = max(UHD_FLOOR_CRF, crf - min(4, max(1, math.ceil(6 * math.log2(floor / max(mbps, 0.1))))))
+    return None, (nxt if nxt < crf else None), \
+        f"bitrate floor {floor:.0f} Mbps not reached even at CRF {crf} (~{mbps:.0f} Mbps)"
 VMAF_MODEL = env("LEANARR_VMAF_MODEL", "/opt/vmaf/vmaf_4k_v0.6.1.json")
 COMMENTARY = re.compile(r"(?i)comment")
 
@@ -1139,7 +1169,7 @@ def uhd_pick_crf(src, jid, plan, work):
     """Encode test samples, step the CRF down until every sample reaches the VMAF target.
     Returns (crf, est_video_bytes, scores) or (None, reason, scores)."""
     target, length, crf, last = plan["vmaf"], plan["length"], plan["crf_start"], []
-    while crf >= plan["crf_min"]:
+    while crf is not None and crf >= UHD_FLOOR_CRF:
         scores, size = [], 0
         for i, t in enumerate(plan["samples"]):
             out = os.path.join(work, f"uhd-{jid}-sample{i}.mkv")
@@ -1154,10 +1184,13 @@ def uhd_pick_crf(src, jid, plan, work):
             scores.append(round(mean, 2))
         mbps = size * 8 / (len(plan["samples"]) * length) / 1e6
         last = scores
-        log(f"  4K test CRF {crf}: VMAF {min(scores)}-{max(scores)} (target {target:g}), video ~{mbps:.0f} Mbps")
-        if min(scores) >= target:
-            return crf, int(mbps * 1e6 / 8 * plan["duration"]), scores
-        crf -= 2
+        log(f"  4K test CRF {crf}: VMAF {min(scores)}-{max(scores)} (target {target:g}), video ~{mbps:.0f} Mbps"
+            f" (floor {plan.get('floor_mbps') or 0:.0f})")
+        chosen, crf, why = next_uhd_crf(crf, scores, mbps, plan)
+        if chosen is not None:
+            return chosen, int(mbps * 1e6 / 8 * plan["duration"]), scores
+        if crf is None:
+            return None, why, last
     return None, f"quality target VMAF {target:g} not reached even at CRF {plan['crf_min']}", last
 
 
@@ -1174,6 +1207,7 @@ def uhd_prepare(row):
     dur = row["duration"]
     length = min(15.0, dur / 20)
     v = main_video(info)
+    nonvideo = non_video_bytes(info, dur)
     try:
         fps = frac(v.get("avg_frame_rate") or v.get("r_frame_rate") or "24000/1001")
     except (ValueError, ZeroDivisionError):
@@ -1183,7 +1217,25 @@ def uhd_prepare(row):
             "min_saving": float(S("uhd_min_saving")), "length": length, "duration": dur, "size": row["size"],
             "samples": sample_points(dur, (0.2, 0.4, 0.6, 0.8), length),
             "checks": sample_points(dur, (0.3, 0.5, 0.7), length),
-            "nonvideo": non_video_bytes(info, dur), "hdr": f["hdr"], "dv_profile": f["dv_profile"]}, None
+            "nonvideo": nonvideo, "floor_mbps": uhd_floor_mbps(row["size"], nonvideo, dur),
+            "hdr": f["hdr"], "dv_profile": f["dv_profile"]}, None
+
+
+def uhd_floor_mbps(size, nonvideo, duration):
+    """Lowest allowed video bitrate of a 4K result: uhd_min_share x the original's video bitrate."""
+    return round(max(0, size - nonvideo) * 8 / max(duration, 1) / 1e6 * float(S("uhd_min_share")), 2)
+
+
+def uhd_floor_problem(row, video):
+    """Server-side guard (does not trust the worker): the encoded picture must not be under the bitrate floor
+    (10% slack: the samples only estimate the whole film). Returns a 'kept: ...' reason or None."""
+    info = ffprobe(row["path"])
+    dur = row["duration"] or float(info["format"].get("duration") or 0)
+    floor = uhd_floor_mbps(row["size"], non_video_bytes(info, dur), dur)
+    mbps = os.path.getsize(video) * 8 / max(dur, 1) / 1e6
+    if mbps < floor * 0.9:
+        return f"kept: new picture {mbps:.1f} Mbps is under the bitrate floor {floor:.1f} Mbps"
+    return None
 
 
 def uhd_desc(plan):
@@ -1274,6 +1326,9 @@ def uhd_encode(row):
             final.append(round(mean, 2))
         if min(final) < plan["vmaf"] - 1:
             return f"kept: finished file scored VMAF {final} (target {plan['vmaf']:g})"
+        why = uhd_floor_problem(row, video)
+        if why:
+            return why
         tmp, why = uhd_assemble(row, video, work)
         if why:
             return why
@@ -1290,6 +1345,9 @@ def uhd_finish_remote(row, video, who, vmaf_note):
     t0 = time.time()
     tmp = None
     try:
+        why = uhd_floor_problem(row, video)
+        if why:
+            return why
         tmp, why = uhd_assemble(row, video, CONFIG["work_dir"])
         if why:
             return why
@@ -1359,7 +1417,7 @@ def worker_seen(name, kind, version, addr, note):
                   "last_seen=excluded.last_seen, note=excluded.note", (name, kind, version, addr, time.time(), note))
 
 
-def claim(worker_name, kind):
+def claim(worker_name, kind, version=""):
     """Give a remote worker the next job (after the pre-checks), or None."""
     # a worker only asks when it has nothing running -> anything still 'working' for it was lost
     # (outage, reboot, crash): put it back in the queue instead of waiting for the lease to run out
@@ -1371,6 +1429,8 @@ def claim(worker_name, kind):
     for p in lost:
         log(f"REQUEUED (lost job, {worker_name} asked for new work): {p}")
     if kind == "uhd":   # 4K worker PC: only 4K jobs, never the normal shrink queue
+        if version_tuple(version) < UHD_MIN_WORKER:   # older 4K workers ignore the bitrate floor
+            return None, f"4K worker {version or '?'} is too old (needs {'.'.join(map(str, UHD_MIN_WORKER))}+; restart it to update)"
         return claim_uhd(worker_name)
     if S("mode") != "shrink":
         return None, "report mode"
@@ -1700,7 +1760,7 @@ class Web(BaseHTTPRequestHandler):
         if self.path == "/api/worker/claim":
             body = self.read_json()
             name, kind = str(body.get("name") or "remote")[:40], str(body.get("kind") or "nvenc")
-            job, why = claim(name, kind)
+            job, why = claim(name, kind, str(body.get("version") or ""))
             worker_seen(name, kind, str(body.get("version") or "")[:20], self.client_address[0],
                         f"job: {job['name']}" if job else f"idle ({why})")
             if not job:

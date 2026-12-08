@@ -45,7 +45,8 @@ re-encoded with x265 on the server's own CPU or on a 4K worker PC (remote GPU wo
 
 1. Four short test samples are encoded at `LEANARR_UHD_CRF_START` (20); the CRF goes down 2 at a time to
    `LEANARR_UHD_CRF_MIN` (14) until every sample reaches the VMAF 4K target `LEANARR_UHD_VMAF` (95 = no visible
-   difference for most people). Not reached, or less than `LEANARR_UHD_MIN_SAVING` (25%) expected: nothing is encoded.
+   difference for most people). The samples must also stay at or above the bitrate floor
+   `LEANARR_UHD_MIN_SHARE` (a third of the original's video bitrate); under it the CRF goes lower still. Not reached, or less than `LEANARR_UHD_MIN_SAVING` (25%) expected: nothing is encoded.
 2. Full encode. HDR10 colour signalling and mastering metadata are carried over. Dolby Vision: the RPU is taken
    with dovi_tool (profile 7 converted to 8.1), put back into the new stream and muxed with mkvmerge; picture and
    RPU frame counts must match. Dolby Vision profile 5 and HLG files are skipped.
@@ -86,6 +87,7 @@ Status page: `http://<host>:8282` (also `/report.json`).
 | `LEANARR_AUDIO_LANGUAGES` | (empty) | audio languages to keep, e.g. `eng`; empty = keep all |
 | `LEANARR_UHD_MODE` | `off` | 4K mode: `off`, `report` or `shrink` |
 | `LEANARR_UHD_MIN_MBPS` / `LEANARR_UHD_VMAF` | `30` / `95` | 4K bitrate floor / VMAF 4K quality target |
+| `LEANARR_UHD_MIN_SHARE` | `0.33` | 4K: the new picture never goes below this share of the original's video bitrate (0 = off) |
 | `LEANARR_UHD_CRF_START` / `LEANARR_UHD_CRF_MIN` / `LEANARR_UHD_PRESET` | `20` / `14` / `slow` | 4K x265 CRF search range and preset |
 | `LEANARR_UHD_X265_PARAMS` | `aq-mode=3:no-sao=1` | extra x265 params for 4K |
 | `LEANARR_UHD_MIN_SAVING` / `LEANARR_UHD_WINDOW` | `0.25` / `always` | 4K minimum saving / when a 4K encode may start |
