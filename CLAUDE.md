@@ -2,6 +2,8 @@
 
 Guide for AI coding agents (and humans) working on this repository. Organization rules:
 https://github.com/H0m3Lab/.github/blob/main/STANDARDS.md
+Every review and release follows its **Security review** checklist (prove every "can't" with a test,
+route list with auth, pattern checklist, full-repo audit by a different model before each minor release).
 
 ## Purpose
 
