@@ -34,6 +34,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$InstallerVersion = '0.7.4'   # = VERSION in leanarr.py / leanarr_worker.py (the server serves the installer of its own tag)
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $Server = $Server.TrimEnd('/'); $Source = $Source.TrimEnd('/')
 if ($Source -notmatch '^https://') { throw '-Source must be an https:// address.' }
@@ -51,6 +52,24 @@ $TaskName = if ($Kind -eq 'uhd') { 'Leanarr 4K Worker' } else { 'Leanarr Worker'
 $Work     = "$Dir\work$sfx"
 $LogFile  = "$Dir\logs\worker$sfx.log"
 $Name     = if ($Kind -eq 'uhd') { "$env:COMPUTERNAME-4K" } else { $env:COMPUTERNAME }
+# An existing folder counts as ours only if an earlier run locked it down: it does not inherit C:\'s rights, it is owned
+# by Administrators or SYSTEM, and nobody else may write to it. A folder made any other way (by default every signed-in
+# user may create and change folders under C:\) could hold a planted ffmpeg.exe or worker that this ELEVATED script
+# would run, so everything runnable in it is deleted and downloaded fresh below.
+function Test-WorkerDirTrusted {
+    if (-not (Test-Path $Dir)) { return $false }
+    $acl = Get-Acl $Dir
+    $admins = @('S-1-5-18', 'S-1-5-32-544')
+    if (-not $acl.AreAccessRulesProtected) { return $false }
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $admins) { return $false }
+    $write = [Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteAttributes, WriteExtendedAttributes, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+    foreach ($r in $acl.Access) {
+        $sid = $r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+        if ($r.AccessControlType -eq 'Allow' -and ($r.FileSystemRights -band $write) -and $sid -notin $admins) { return $false }
+    }
+    return $true
+}
+$trusted = Test-WorkerDirTrusted
 New-Item -ItemType Directory -Force -Path $Dir, $Work, "$Dir\app", "$Dir\logs" | Out-Null
 # an older install runs as SYSTEM and holds its files open: stop it first (it is re-created below)
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName $TaskName }
@@ -62,7 +81,15 @@ if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) { Stop-
 # Leftovers of an older install are owned by SYSTEM, so Administrators take them over first.
 function Set-WorkerRights {
     takeown /A /R /F $Dir 2>&1 | Out-Null
-    icacls $Dir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' /C /Q | Out-Null
+    # a NEW permission list replaces the old one whole (icacls /grant:r would keep extra entries someone added)
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+    foreach ($g in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-19', 'ReadAndExecute'))) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$g[0], $g[1],
+            'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    }
+    Set-Acl -Path $Dir -AclObject $acl
     icacls "$Dir\*" /reset /T /C /Q | Out-Null
     foreach ($w in @(Get-ChildItem $Dir -Directory | Where-Object { $_.Name -eq 'app' -or $_.Name -eq 'logs' -or $_.Name -like 'work*' })) {
         icacls $w.FullName /grant '*S-1-5-19:(OI)(CI)M' /C /Q | Out-Null
@@ -70,6 +97,20 @@ function Set-WorkerRights {
 }
 # repair first, so an install broken by 0.7.2 (unreadable ffmpeg/python files) can run its checks below
 Set-WorkerRights
+if (-not $trusted) {
+    # now only administrators can write here: drop anything that could have been planted before
+    Write-Host "$Dir was not locked down yet: ffmpeg and the worker program are downloaded fresh."
+    $other = if ($Kind -eq 'uhd') { 'Leanarr Worker' } else { 'Leanarr 4K Worker' }
+    if (Get-ScheduledTask -TaskName $other -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $other   # its files are removed too: it is set up again by its own command
+        Write-Warning "Run the /worker-setup command for '$other' too: its files are downloaded fresh as well."
+    }
+    foreach ($p in @("$Dir\ffmpeg", "$Dir\ffmpeg-uhd", "$Dir\ffmpeg.zip", "$Dir\ffmpeg-uhd.zip", "$Dir\ffmpeg-tmp", "$Dir\ffmpeg-uhd-tmp",
+                     "$Dir\leanarr_worker.py", "$Dir\run.ps1", "$Dir\run-4k.ps1")) {
+        if (Test-Path $p) { Remove-Item $p -Recurse -Force }
+    }
+    Get-ChildItem "$Dir\app" -Force | Remove-Item -Recurse -Force
+}
 if ($Kind -eq 'uhd') {
     $free = (Get-PSDrive ($Dir.Substring(0, 1))).Free / 1GB
     Write-Host ("Free space on {0}: {1:N0} GB (a 4K movie needs up to ~2x its size while it is worked on)" -f $Dir.Substring(0, 2), $free)
@@ -152,6 +193,10 @@ try { $ver = ([string](Invoke-RestMethod "$Server/version" -TimeoutSec 15)).Trim
 if ($ver -notmatch '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$') {
     throw "The Leanarr server at $Server did not report its version (needs Leanarr 0.7.2 or newer, and the right address)."
 }
+# never install a worker older than this installer (a forged answer could otherwise pick an old release with known holes)
+if ([version]$ver -lt [version]$InstallerVersion) {
+    throw "The Leanarr server reports version $ver, older than this installer ($InstallerVersion). Update the server first."
+}
 # admin-only copy for the tests below; the task's own copy goes to app\ (which the worker may update)
 Invoke-WebRequest "$Source/v$ver/leanarr_worker.py" -OutFile "$Dir\leanarr_worker.py" -UseBasicParsing
 if (-not (Select-String -Path "$Dir\leanarr_worker.py" -SimpleMatch "VERSION = `"$ver`"" -Quiet)) {
@@ -187,7 +232,8 @@ try {
     $have = ''
     $m = Select-String -Path $py -Pattern '^VERSION = "([0-9.]+)"' | Select-Object -First 1
     if ($m) { $have = $m.Matches[0].Groups[1].Value }
-    if ($want -match '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$' -and $want -ne $have) {
+    # only ever newer: a forged answer must not move the worker back to an old release with known holes
+    if ($want -match '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$' -and ($have -notmatch '^[0-9.]+$' -or [version]$want -gt [version]$have)) {
         Invoke-WebRequest "__SOURCE__/v$want/leanarr_worker.py" -OutFile "$py.new" -UseBasicParsing -TimeoutSec 60
         if (Select-String -Path "$py.new" -SimpleMatch "VERSION = `"$want`"" -Quiet) { Move-Item "$py.new" $py -Force }
         else { Remove-Item "$py.new" -Force }

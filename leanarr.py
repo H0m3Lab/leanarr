@@ -26,7 +26,7 @@ import argparse, base64, datetime as dt, hmac, html, ipaddress, json, math, os, 
 import urllib.error, urllib.parse, urllib.request, http.cookiejar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.7.3"
+VERSION = "0.7.4"
 
 
 def env(name, default):
@@ -279,6 +279,16 @@ def extra_problem(text):
         if opt == "-x265-params" and any(k.strip().lower().startswith(X265_FILE_KEYS)
                                          for k in re.split(r"[:=]", val)[::2]):
             return "-x265-params: options that read or write files are not allowed"
+    return None
+
+
+def x265_params_problem(text):
+    """None if a colon-separated x265 parameter list is safe to pass on, else why not (no files, no paths)."""
+    text = text or ""
+    if not re.fullmatch(r"[A-Za-z0-9=:,.()_+-]*", text):
+        return "only letters, digits and = : , . ( ) _ + - are allowed"
+    if any(k.strip().lower().startswith(X265_FILE_KEYS) for k in re.split(r"[:=]", text)[::2]):
+        return "options that read or write files are not allowed"
     return None
 
 
@@ -1105,7 +1115,12 @@ def uhd_x265_params(path, v):
                     params.append(f"max-cll={int(sd['max_content'])},{int(sd['max_average'])}")
             except (KeyError, ValueError, ZeroDivisionError):
                 pass
-    extra = [x for x in (S("uhd_x265_params") or "").split(":") if x.strip()]
+    # checked on save and again here (a value set through the environment or an older version skipped the check)
+    extra_text = S("uhd_x265_params") or ""
+    if x265_params_problem(extra_text):
+        log(f"4K extra x265 params ignored: {x265_params_problem(extra_text)}")
+        extra_text = ""
+    extra = [x for x in extra_text.split(":") if x.strip()]
     return ":".join(params + extra + ["log-level=error"])
 
 
@@ -1646,6 +1661,10 @@ def save_settings(form):
                     errors.append(f"{label}: use language codes like eng or eng,jpn"); continue
             if key.endswith("_extra"):
                 problem = extra_problem(v)
+                if problem:
+                    errors.append(f"{label}: {problem}"); continue
+            if key == "uhd_x265_params":
+                problem = x265_params_problem(v)
                 if problem:
                     errors.append(f"{label}: {problem}"); continue
             c.execute("insert into settings(key,value) values(?,?) on conflict(key) do update set value=excluded.value", (key, v))

@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-08
+
+### Security
+Found by Codebrief's weekly AI audit; each one was proven against the code first.
+- The 4K "extra x265 params" setting was saved without any check, so it could add x265 options that write files
+  (`csv=`, `analysis-save=`, ...) on the server and on 4K workers. It is now checked on save and again before use
+  (only letters, digits and `= : , . ( ) _ + -`, no file options); a bad value is ignored and logged.
+- Workers trusted the job the server sent. Because the server speaks plain HTTP, a forged answer could pick the
+  job id (which goes into file names, e.g. `..\..pp\...`), the extension, the preset or the 4K x265 params. Workers
+  now refuse a job unless its id is a plain number, the extension a plain one, presets plain words, quality values
+  numbers and the 4K x265 params pass the same check as the server's.
+- Windows workers accepted an update to ANY version the server named, including older releases with known holes.
+  The runner now only moves to a newer version, and the installer refuses a server older than itself.
+- The installer could run an ffmpeg.exe planted before the first install: `C:\LeanarrWorker` inherits C:'s rights
+  (any signed-in user may create and change it) and an existing ffmpeg was reused. A folder that was not locked down
+  by an earlier run now has its ffmpeg builds, worker program and runners deleted and downloaded fresh. The lock-down
+  itself now replaces the folder's permission list whole (0.7.3 kept extra entries someone had added).
+  **Upgrade:** run the `/worker-setup` command again on each Windows worker after updating the server.
+
 ## [0.7.3] - 2026-12-08
 
 ### Fixed

@@ -103,13 +103,18 @@ CHANGELOG line.
 - No real tracker names, hosts, keys, or paths in code, tests, or docs; examples use placeholders.
 - Windows workers install and update only from `LEANARR_WORKER_SOURCE` (HTTPS) at the tag `v{VERSION}`; the server's
   plain-HTTP `/version` may only name a version (`^\d+\.\d+\.\d+$`), and the runner keeps a download only if it
-  carries that version. Never make a worker run code it got from the server. The task runs as LOCAL SERVICE; it may
-  write only to `app\`, `work*\` and `logs\` (never to ffmpeg or `run*.ps1`, which the installer runs as admin).
+  carries that version; it never moves to an older version. Never make a worker run code it got from the server, and
+  check every job field that reaches a path or an encoder option (`job_problem()`). The task runs as LOCAL SERVICE; it
+  may write only to `app\`, `work*\` and `logs\` (never to ffmpeg or `run*.ps1`, which the installer runs as admin).
+  The installer runs elevated: it trusts an existing install folder only if an earlier run locked it down
+  (`Test-WorkerDirTrusted`), else it deletes and re-downloads everything runnable in it.
+- The 4K x265 params setting passes `x265_params_problem()` on save, before use, and again in the worker.
 
 ## Releases
 
-Semantic versioning. The version is `VERSION` in both `leanarr.py` and `leanarr_worker.py`; keep them
-equal. Steps: CHANGELOG `[Unreleased]` → new version section, bump both constants, commit, tag
+Semantic versioning. The version is `VERSION` in both `leanarr.py` and `leanarr_worker.py` and `$InstallerVersion` in
+`Setup-LeanarrWorker.ps1`; keep all three equal.
+Steps: CHANGELOG `[Unreleased]` → new version section, bump the three constants, commit, tag
 `vX.Y.Z`, GitHub release with that section as notes.
 **Push the tag before deploying the server:** Windows workers fetch `v{VERSION}` from GitHub, so a server running an
 untagged version leaves them on their old program (and new installs fail).

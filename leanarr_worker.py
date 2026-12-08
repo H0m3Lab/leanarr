@@ -17,7 +17,7 @@ e.g. the gyan.dev "full" build).
 """
 import argparse, http.client, json, math, os, platform, re, shlex, shutil, subprocess, sys, tempfile, time, urllib.parse
 
-VERSION = "0.7.3"
+VERSION = "0.7.4"
 
 
 LOG_FILE = None
@@ -135,6 +135,51 @@ def extra_problem(text):
     return None
 
 
+def x265_params_problem(text):
+    """None if a colon-separated x265 parameter list is safe to pass on, else why not (no files, no paths)."""
+    text = text or ""
+    if not re.fullmatch(r"[A-Za-z0-9=:,.()_+-]*", text):
+        return "only letters, digits and = : , . ( ) _ + - are allowed"
+    if any(k.strip().lower().startswith(X265_FILE_KEYS) for k in re.split(r"[:=]", text)[::2]):
+        return "options that read or write files are not allowed"
+    return None
+
+
+def job_problem(job):
+    """None if a job from the server is safe to run, else why not. The server speaks plain HTTP, so a forged answer
+    must not be able to name files (the job id and the name's extension go into paths) or add encoder options."""
+    if not isinstance(job, dict) or not re.fullmatch(r"\d{1,12}", str(job.get("id", ""))):
+        return "job id is not a number"
+    if not isinstance(job.get("name"), str) or not isinstance(job.get("size"), (int, float)):
+        return "job name or size missing"
+    word = r"[A-Za-z0-9]{1,12}"   # presets: a plain word, never an option
+    try:
+        if job.get("kind") == "uhd":
+            plan = job["uhd"]
+            if not re.fullmatch(word, str(plan["preset"])):
+                return "unsafe 4K preset"
+            problem = x265_params_problem(plan["x265_params"])
+            if problem:
+                return f"unsafe 4K x265 params ({problem})"
+            for k in ("crf_start", "crf_min", "vmaf", "min_saving", "length", "duration", "size", "nonvideo"):
+                float(plan[k])
+            [float(t) for t in plan["samples"]] + [float(t) for t in plan["checks"]]
+        else:
+            for k, q in (("nvenc", "cq"), ("x265", "crf")):
+                s = job.get(k)
+                if s is not None and (not re.fullmatch(word, str(s["preset"])) or not re.fullmatch(r"\d{1,2}(\.\d+)?", str(s[q]))):
+                    return f"unsafe {k} preset or quality"
+    except (KeyError, TypeError, ValueError):
+        return "job plan incomplete"
+    return None
+
+
+def safe_ext(name):
+    """The file's extension if it is a plain one (.mkv, .mp4, ...), else .mkv."""
+    ext = os.path.splitext(name)[1]
+    return ext if re.fullmatch(r"\.[A-Za-z0-9]{1,5}", ext) else ".mkv"
+
+
 def worker_extra(text):
     problem = extra_problem(text)
     if problem:
@@ -166,7 +211,7 @@ def build_cmd(ffmpeg, src, dst, job, kind):
 
 def run_job(srv, job, args):
     jid = job["id"]
-    ext = os.path.splitext(job["name"])[1] or ".mkv"
+    ext = safe_ext(job["name"])
     src = os.path.join(args.work_dir, f"leanarr-src-{jid}{ext}")
     out = os.path.join(args.work_dir, f"leanarr-out-{jid}.mkv")
     try:
@@ -284,7 +329,7 @@ def check_uhd_tools(args):
 
 def run_uhd(srv, job, args):
     jid, plan = job["id"], job["uhd"]
-    src = os.path.join(args.work_dir, f"leanarr-src-{jid}{os.path.splitext(job['name'])[1] or '.mkv'}")
+    src = os.path.join(args.work_dir, f"leanarr-src-{jid}{safe_ext(job['name'])}")
     out = os.path.join(args.work_dir, f"leanarr-out-{jid}.mkv")
     samples = [os.path.join(args.work_dir, f"leanarr-sample-{jid}-{i}.mkv") for i in range(len(plan["samples"]))]
 
@@ -428,6 +473,16 @@ def main():
             log(f"server not reachable: {e}")
             status, job = 0, None
         if status == 200 and job:
+            problem = job_problem(job)
+            if problem:   # never run it; report only an id that is a plain number
+                log(f"refused a job from the server: {problem}")
+                if re.fullmatch(r"\d{1,12}", str(job.get("id", "") if isinstance(job, dict) else "")):
+                    try:
+                        srv.call("POST", f"/api/worker/fail/{job['id']}", {"error": f"worker refused the job: {problem}"})
+                    except Exception:
+                        pass
+                time.sleep(args.poll)
+                continue
             (run_uhd if job.get("kind") == "uhd" else run_job)(srv, job, args)
             if args.once:
                 return
