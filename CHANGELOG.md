@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-08
+
+### Added
+- "Library order" setting (`LEANARR_LIBRARY_ORDER`): finish whole libraries first, in the order given (e.g.
+  `/media/movies,/media/tv` = all movies, then TV). Inside a library, and when empty (default), the biggest saving
+  still goes first. Only folders in `LEANARR_LIBRARIES` are accepted. The 4K queue is not affected.
+
 ## [0.8.0] - 2026-12-08
 
 ### Added

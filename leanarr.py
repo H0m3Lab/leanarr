@@ -27,7 +27,7 @@ import subprocess, threading, time
 import urllib.error, urllib.parse, urllib.request, http.cookiejar, http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 
 
 def env(name, default):
@@ -144,6 +144,9 @@ SETTINGS = {
                        "Skip the full encode if the samples say it saves less than this (0.25 = 25%)."),
     "uhd_window": (env("LEANARR_UHD_WINDOW", "always"), "text", "4K encode hours",
                    "HH:MM-HH:MM, 'always' or 'never'. When a 4K encode may START (a running one finishes)."),
+    "library_order": (env("LEANARR_LIBRARY_ORDER", ""), "text", "Library order",
+                      "Finish these libraries first, in this order, comma-separated (e.g. /media/movies,/media/tv). "
+                      "Inside a library, and when empty: biggest saving first."),
 }
 DOLBY_CODECS = ("ac3", "eac3", "truehd")
 UHD_WIDTH = 3000
@@ -891,11 +894,22 @@ def record_result(row, result, who):
     log(f"{status.upper()} [{who}]: {row['path']}: {result}")
 
 
+def library_order():
+    """The 'Library order' setting as a list of library folders (only ones in LEANARR_LIBRARIES)."""
+    libs = {l.rstrip("/") for l in CONFIG["libraries"]}
+    return [x.strip().rstrip("/") for x in str(S("library_order")).split(",") if x.strip().rstrip("/") in libs]
+
+
 def next_candidate(uhd=0):
-    """Best next shrink job. 4K jobs (uhd=1) only go to the 4K worker on this server, never to the others."""
+    """Best next shrink job: libraries in 'Library order' first, then biggest saving. 4K jobs (uhd=1) only go to the
+    4K worker on this server, never to the others."""
+    order = library_order()
+    rank = "".join(f"when substr(path, 1, {len(lib) + 1}) = ? then {i} " for i, lib in enumerate(order))
+    rank_sql = f"case {rank}else {len(order)} end, " if order else ""
     with db() as c:
         return c.execute("select rowid as id, * from files where status='candidate' and coalesce(audio_status,'')!='working' "
-                         "and coalesce(uhd,0)=? order by est_saving desc limit 1", (uhd,)).fetchone()
+                         f"and coalesce(uhd,0)=? order by {rank_sql}est_saving desc limit 1",
+                         (uhd, *[lib + "/" for lib in order])).fetchone()
 
 
 def local_worker(once=False):
@@ -1667,6 +1681,13 @@ def save_settings(form):
                     errors.append(f"{label}: must be a number between {lo} and {hi}"); continue
             if key in ("window", "remote_window", "dolby_window", "uhd_window") and v.lower() not in ("always", "never", "none", "off")                     and not re.fullmatch(r"\d\d:\d\d-\d\d:\d\d", v):
                 errors.append(f"{label}: use HH:MM-HH:MM, 'always' or 'never'"); continue
+            if key == "library_order":
+                libs = {l.rstrip("/") for l in CONFIG["libraries"]}
+                parts = [x.strip().rstrip("/") for x in v.split(",") if x.strip()]
+                bad = [x for x in parts if x not in libs]
+                if bad:
+                    errors.append(f"{label}: not a library: {', '.join(bad)} (libraries: {', '.join(sorted(libs))})"); continue
+                v = ",".join(parts)
             if key == "audio_languages":
                 v = ",".join(x.strip().lower() for x in v.split(",") if x.strip())
                 if v and not re.fullmatch(r"[a-z]{2,3}(,[a-z]{2,3})*", v):
