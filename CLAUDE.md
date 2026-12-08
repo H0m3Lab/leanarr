@@ -61,6 +61,7 @@ seed_rules.example.json     copy to seed_rules.json (git-ignored); real tracker 
 | Task | Command |
 |---|---|
 | Syntax check | `python -m py_compile leanarr.py leanarr_worker.py` |
+| Tests | `python -m unittest discover -s tests -v` |
 | Lint | `pipx run ruff==0.8.4 check --select E9,F63,F7,F82,F401,F841 --target-version py312 .` |
 | Report only | `python3 leanarr.py --scan` |
 | Daemon | `python3 leanarr.py` |
@@ -68,7 +69,8 @@ seed_rules.example.json     copy to seed_rules.json (git-ignored); real tracker 
 | Docker | `docker compose up -d --build` |
 
 CI (`.github/workflows/ci.yml`) runs the compile check, ruff, a JSON check of the example rules,
-the Docker build, and a gitleaks history scan. There are no unit tests yet. Test real changes in
+the unit tests (`python -m unittest discover -s tests`), the Docker build, and a gitleaks history scan. Tests cover
+the web login only so far. Test real changes in
 `report` mode first, then `shrink` on a **copy** of a few files, never on a live library.
 
 ## Configuration
@@ -96,8 +98,11 @@ CHANGELOG line.
 ## Security
 
 - The worker API requires `LEANARR_WORKER_TOKEN`. Do not add unauthenticated write endpoints.
-- Web UI routes go through `Web.ui_ok()` (login when `LEANARR_UI_PASSWORD` is set, else IP/known-host only against
-  DNS rebinding); form posts also need `same_origin()`. The worker token is only shown behind a UI password.
+- Web UI routes go through `Web.ui_ok()`: `LEANARR_UI_PASSWORD` (Basic auth, older setups) if set, else the built-in
+  login (`login` table, one row: first visitor creates it at `/setup`, which answers only under IP/known host names
+  until then; PBKDF2 hash; HMAC-signed cookie with the row's `session_key`; sign out rotates the key; attempt limit
+  counted before the hash check; `--reset-login`). Form posts also need `same_origin()`. `/health`, `/version`,
+  `/download/*` and `/api/worker/*` (worker token) stay outside the login. The worker token is only shown behind a login.
 - Extra encoder options pass `extra_problem()` (option allowlist `EXTRA_OPTIONS`) on save, before use, and again in
   the worker. Keep both copies of the list equal.
 - No real tracker names, hosts, keys, or paths in code, tests, or docs; examples use placeholders.

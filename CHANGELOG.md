@@ -6,6 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-08
+
+### Added
+- Built-in login. Without `LEANARR_UI_PASSWORD`, the first person to open Leanarr creates the admin login (user name +
+  password, at least 12 characters); everyone after that gets a sign-in page. The password is stored only as a
+  PBKDF2-SHA256 hash (600,000 rounds); a signed cookie (HttpOnly, SameSite=Strict, Secure behind an https proxy) keeps
+  you signed in for 30 days; *sign out* ends every signed-in browser. 10 failed sign-ins per address lock it for 15
+  minutes. `leanarr.py --reset-login` removes the login so the next visitor creates a new one.
+- `/worker-setup` now shows the worker key behind the built-in login too.
+- First unit tests (`tests/test_login.py`, standard library) and a CI step that runs them.
+
+### Changed
+- Until the login exists, the setup page answers only under an IP address, `localhost` or `LEANARR_ALLOWED_HOSTS`
+  (the old no-password guard against DNS rebinding).
+- `LEANARR_UI_PASSWORD` still works and wins over the built-in login (older setups); its check now compares bytes,
+  so a password with non-ASCII characters works.
+- Web requests time out after 120 s of silence; a form over 64 KB is refused (413) instead of being cut off.
+
+### Security
+- Review by Codex before release: the sign-in limit is checked and counted in one step, so parallel attempts cannot
+  pass it; a form cut off at the size cap could have saved a wrong setting, so it is refused now. Accepted: behind a
+  reverse proxy all clients share its address, so ten wrong guesses lock the proxy name for 15 minutes (IP access
+  still works).
+- Workers and the Windows installer are 0.8.0 (no changes besides the version).
+
 ## [0.7.4] - 2026-12-08
 
 ### Security

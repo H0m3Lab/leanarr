@@ -22,11 +22,12 @@ Run:  python3 leanarr.py            (daemon: web UI + API + scanner + local work
       python3 leanarr.py --once     (one scan + shrink everything eligible now with the local worker)
 Environment variables give the defaults; the settings page overrides them (stored in the DB).
 """
-import argparse, base64, datetime as dt, hmac, html, ipaddress, json, math, os, re, shlex, shutil, sqlite3, subprocess, threading, time
-import urllib.error, urllib.parse, urllib.request, http.cookiejar
+import argparse, base64, datetime as dt, hashlib, hmac, html, ipaddress, json, math, os, re, secrets, shlex, shutil, sqlite3
+import subprocess, threading, time
+import urllib.error, urllib.parse, urllib.request, http.cookiejar, http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.7.4"
+VERSION = "0.8.0"
 
 
 def env(name, default):
@@ -223,6 +224,9 @@ def init_db():
         create table if not exists settings (key text primary key, value text);
         create table if not exists workers (name text primary key, kind text, version text, addr text,
                                             last_seen real, note text);
+        -- web login (0.8.0): one row; the primary key makes "the first person to set it wins" atomic
+        create table if not exists login (id integer primary key check (id = 1), user text not null,
+                                          pw_hash text not null, session_key text not null, created_at real);
         """)
         cols = {r[1] for r in c.execute("pragma table_info(files)")}
         for col, typ in (("worker", "text"), ("lease_until", "real"), ("layout_ok", "integer"),
@@ -1491,15 +1495,22 @@ table{width:100%;border-collapse:collapse;background:var(--card);border-radius:1
 td,th{padding:6px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--mut);font-weight:600}
 .mut{color:var(--mut)}.wrap{word-break:break-all}.scroll{overflow-x:auto}.warn{background:var(--warn);color:#fff;padding:10px;border-radius:8px;margin:10px 0}
 form .row{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0}
-input[type=text],select{width:100%;max-width:520px;padding:6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
+.login{max-width:360px;margin:40px auto}.login input{width:100%;box-sizing:border-box;margin:4px 0 10px}
+.signout{display:inline}.signout button{background:none;color:var(--acc);padding:0;font:inherit;text-decoration:underline}
+input[type=text],input[type=password],select{width:100%;max-width:520px;padding:6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg)}
 button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:10px 18px;font-size:15px;cursor:pointer}"""
 
 
-def page(title, body):
-    return (f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+def page(title, body, nav=True):
+    links = ""
+    if nav:
+        links = (" · <a href='/'>status</a> · <a href='/settings'>settings</a> · "
+                 "<a href='/worker-setup'>add a GPU worker</a> · <a href='/report.json'>report.json</a>")
+        if not CONFIG["ui_password"] and get_login():
+            links += " · <form class='signout' method='post' action='/logout'><button>sign out</button></form>"
+    return (f"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
             f"<title>{title}</title><style>{CSS}</style></head><body><main>{body}"
-            f"<p class='mut'>Leanarr {VERSION} by H0m3Lab · <a href='/'>status</a> · <a href='/settings'>settings</a> · "
-            f"<a href='/worker-setup'>add a GPU worker</a> · <a href='/report.json'>report.json</a></p></main></body></html>")
+            f"<p class='mut'>Leanarr {VERSION} by H0m3Lab{links}</p></main></body></html>")
 
 
 def status_page():
@@ -1582,7 +1593,8 @@ def worker_setup_page(host):
         return page("Add a GPU worker", "<h1>Add a GPU worker</h1><div class='warn'>Remote workers are off: "
                     "set LEANARR_WORKER_TOKEN on the server first.</div>")
     # the token guards the whole worker API: only show it when the page itself is behind a login
-    token = CONFIG["worker_token"] if CONFIG["ui_password"] else "PASTE-LEANARR_WORKER_TOKEN-HERE"
+    behind_login = bool(CONFIG["ui_password"] or get_login())
+    token = CONFIG["worker_token"] if behind_login else "PASTE-LEANARR_WORKER_TOKEN-HERE"
     if not CONFIG["worker_source"].startswith("https://"):
         return page("Add a GPU worker", "<h1>Add a GPU worker</h1><div class='warn'>LEANARR_WORKER_SOURCE must be an "
                     "https:// address (workers only install and update over HTTPS).</div>")
@@ -1593,8 +1605,8 @@ def worker_setup_page(host):
            f"& ([scriptblock]::Create($s)) -Server '{server}' -Token '{token}'"
            + ("" if src == "https://raw.githubusercontent.com/H0m3Lab/leanarr" else f" -Source '{src}'"))
     cmd_uhd = cmd + " -Kind uhd"
-    token_note = "" if CONFIG["ui_password"] else (
-        "<div class='warn'>The worker key is not shown because this page has no login (LEANARR_UI_PASSWORD). "
+    token_note = "" if behind_login else (
+        "<div class='warn'>The worker key is not shown because this page has no login. "
         "Replace PASTE-LEANARR_WORKER_TOKEN-HERE with LEANARR_WORKER_TOKEN from the server's .env file.</div>")
     esc = html.escape
     body = f"""<h1>Add a GPU worker</h1>{token_note}
@@ -1673,8 +1685,128 @@ def save_settings(form):
     return "Saved." if not errors else "Saved, except: " + "; ".join(errors)
 
 
+# ------------------------------------------------------------------ web login
+# 0.8.0: with no LEANARR_UI_PASSWORD, the first person to open the page creates the admin login (user + password);
+# everyone after that gets a sign-in page. The password is kept only as a PBKDF2 hash; a signed cookie keeps you
+# signed in. `leanarr.py --reset-login` clears it, so the next visitor creates a new one. Outside the login on
+# purpose: /health (monitoring), /version + /download/* (workers, nothing secret) and /api/worker/* (worker token).
+
+PBKDF2_ITER = 600_000
+SESSION_DAYS = 30
+COOKIE = "leanarr_session"
+USER_RE = re.compile(r"[A-Za-z0-9._@-]{1,64}")
+MIN_PW = 12
+FAILS = {}  # client address -> (sign-in attempts, time of the first one)
+FAILS_LOCK = threading.Lock()
+MAX_FAILS, FAIL_WINDOW = 10, 900
+
+
+def hash_pw(pw, salt=None, iterations=PBKDF2_ITER):
+    salt = salt if salt is not None else secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, iterations)
+    return f"pbkdf2_sha256${iterations}${salt.hex()}${digest.hex()}"
+
+
+def check_pw(pw, stored):
+    try:
+        algo, iterations, salt, _ = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        return hmac.compare_digest(hash_pw(pw, bytes.fromhex(salt), int(iterations)), stored)
+    except ValueError:
+        return False
+
+
+def get_login():
+    """(user, pw_hash, session_key) or None while nobody has set up the login yet."""
+    with db() as c:
+        r = c.execute("select user, pw_hash, session_key from login where id = 1").fetchone()
+    return tuple(r) if r else None
+
+
+def create_login(user, pw):
+    """Save the first login and return its session key, or None if someone already set one (first one wins)."""
+    key = secrets.token_hex(32)
+    try:
+        with db() as c:
+            c.execute("insert into login values (1, ?, ?, ?, ?)", (user, hash_pw(pw), key, time.time()))
+        return key
+    except sqlite3.IntegrityError:
+        return None
+
+
+def end_all_sessions():
+    """New session key: every signed-in browser (and any copied cookie) has to sign in again."""
+    with db() as c:
+        c.execute("update login set session_key = ? where id = 1", (secrets.token_hex(32),))
+
+
+def reset_login():
+    with db() as c:
+        c.execute("delete from login")
+
+
+def make_session(user, key, days=SESSION_DAYS):
+    msg = f"{user}|{int(time.time()) + days * 86400}"
+    sig = hmac.new(bytes.fromhex(key), msg.encode(), hashlib.sha256).hexdigest()
+    return base64.urlsafe_b64encode(f"{msg}|{sig}".encode()).decode()
+
+
+def session_ok(value, login):
+    """True if the cookie was signed with the current login's key, is for its user and has not expired."""
+    if not value or not login:
+        return False
+    try:
+        user, exp, sig = base64.urlsafe_b64decode(value.encode()).decode().rsplit("|", 2)
+        want = hmac.new(bytes.fromhex(login[2]), f"{user}|{exp}".encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, want) and user == login[0] and int(exp) > time.time()
+    except (ValueError, UnicodeDecodeError):
+        return False
+
+
+def take_attempt(addr):
+    """Check the limit and count this sign-in attempt in one step (under the lock, before the password check), so
+    parallel attempts cannot pass the limit. False = over the limit. A successful sign-in clears the count.
+    Behind a reverse proxy every client shares the proxy's address, so ten wrong guesses lock everyone out for
+    15 minutes (accepted: open Leanarr by IP address meanwhile)."""
+    with FAILS_LOCK:
+        n, first = FAILS.get(addr, (0, 0))
+        if time.time() - first > FAIL_WINDOW:
+            n, first = 0, time.time()
+        if n >= MAX_FAILS:
+            return False
+        FAILS[addr] = (n + 1, first)
+        return True
+
+
+def setup_page(msg=""):
+    err = f"<div class='warn'>{html.escape(msg)}</div>" if msg else ""
+    return page("Leanarr: create admin login", (
+        "<div class='login'><h1>Welcome to Leanarr</h1>"
+        "<p>No login is set up yet. Choose the admin user name and password for this page. "
+        "<b>The first person to do this sets it.</b></p>" + err +
+        "<form method='post' action='/setup'>"
+        "<label>User name<input type='text' name='user' autocomplete='username' required maxlength='64'></label>"
+        f"<label>Password (at least {MIN_PW} characters)"
+        "<input type='password' name='pw' autocomplete='new-password' required></label>"
+        "<label>Password again<input type='password' name='pw2' autocomplete='new-password' required></label>"
+        "<button>Create login</button></form></div>"), nav=False)
+
+
+def login_page(msg=""):
+    err = f"<div class='warn'>{html.escape(msg)}</div>" if msg else ""
+    return page("Leanarr: sign in", (
+        "<div class='login'><h1>Leanarr</h1>" + err +
+        "<form method='post' action='/login'>"
+        "<label>User name<input type='text' name='user' autocomplete='username' required></label>"
+        "<label>Password<input type='password' name='pw' autocomplete='current-password' required></label>"
+        "<button>Sign in</button></form></div>"), nav=False)
+
+
 class Web(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # a client that stops sending mid-request cannot hold a thread forever (long enough for a slow worker upload)
+    timeout = 120
 
     def log_message(self, *a):
         pass
@@ -1695,24 +1827,10 @@ class Web(BaseHTTPRequestHandler):
             return False
         return True
 
-    def ui_ok(self):
-        """Web UI pages: a login when LEANARR_UI_PASSWORD is set, else only under a known host name."""
-        pw = CONFIG["ui_password"]
-        if pw:
-            got = self.headers.get("Authorization", "")
-            if got.startswith("Basic "):
-                try:
-                    if hmac.compare_digest(base64.b64decode(got[6:]).decode("utf-8", "replace").split(":", 1)[-1]
-                                           .encode(), pw.encode()):
-                        return True
-                except ValueError:
-                    pass
-            self.send_response(401)
-            self.send_header("WWW-Authenticate", 'Basic realm="Leanarr"')
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return False
-        host = urllib.parse.urlsplit("//" + (self.headers.get("Host") or "")).hostname or ""
+    def host_ok(self):
+        """Answer only under an IP address or a known name, so a DNS-rebinding web page (its own name pointing
+        at this server) can neither use the page nor claim the first login."""
+        host = (urllib.parse.urlsplit("//" + (self.headers.get("Host") or "")).hostname or "").lower()
         try:
             ipaddress.ip_address(host)
             return True
@@ -1721,8 +1839,130 @@ class Web(BaseHTTPRequestHandler):
         if host == "localhost" or host in CONFIG["allowed_hosts"]:
             return True
         self.send(403, f"unknown host name {host!r}: open Leanarr by IP address, or add the name to "
-                       "LEANARR_ALLOWED_HOSTS (or set LEANARR_UI_PASSWORD)")
+                       "LEANARR_ALLOWED_HOSTS")
         return False
+
+    def redirect(self, where, cookie=None):
+        self.send_response(303)
+        self.send_header("Location", where)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def cookie(self):
+        jar = http.cookies.SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie", ""))
+        except http.cookies.CookieError:
+            return ""
+        return jar[COOKIE].value if COOKIE in jar else ""
+
+    def session_cookie(self, value, max_age):
+        # Secure when the page came through an https reverse proxy (the browser then never sends it over http)
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+        return f"{COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
+
+    def read_form(self):
+        """The posted form, or None (after answering 413 and closing the connection) if it is not 0-64 KB:
+        a cut-off form could save a wrong value."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if not 0 <= n <= 64 * 1024:
+            self.close_connection = True
+            self.send_response(413)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return None
+        return urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True)
+
+    def ui_ok(self):
+        """Web UI pages: LEANARR_UI_PASSWORD (browser login, older setups) if set, else the built-in login."""
+        pw = CONFIG["ui_password"]
+        if not pw:
+            login = get_login()
+            if login is None:  # first start: send everyone to "create admin login"
+                if self.host_ok():
+                    self.redirect("/setup")
+                return False
+            if session_ok(self.cookie(), login):
+                return True
+            self.redirect("/login")
+            return False
+        got = self.headers.get("Authorization", "")
+        if got.startswith("Basic "):
+            try:
+                if hmac.compare_digest(base64.b64decode(got[6:]).decode("utf-8", "replace").split(":", 1)[-1]
+                                       .encode(), pw.encode()):
+                    return True
+            except ValueError:
+                pass
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Leanarr"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return False
+
+    def login_get(self):
+        if CONFIG["ui_password"]:
+            return self.redirect("/")
+        login = get_login()
+        if self.path == "/setup" and login:
+            return self.redirect("/login")
+        if self.path == "/login" and not login:
+            return self.redirect("/setup")
+        if self.path == "/setup":
+            return self.send(200, setup_page(), "text/html; charset=utf-8") if self.host_ok() else None
+        return self.send(200, login_page(), "text/html; charset=utf-8")
+
+    def login_post(self):
+        if CONFIG["ui_password"]:
+            return self.redirect("/")
+        if not self.same_origin():
+            return self.send(403, "cross-site request refused")
+        form = self.read_form()
+        if form is None:
+            return
+        field = lambda k: (form.get(k) or [""])[0]  # noqa: E731
+        html_page = "text/html; charset=utf-8"
+        if self.path == "/logout":
+            if session_ok(self.cookie(), get_login()):  # only a signed-in browser may sign everyone out
+                end_all_sessions()
+            return self.redirect("/login", self.session_cookie("", 0))
+        if self.path == "/setup":
+            if not self.host_ok():
+                return
+            if get_login():
+                return self.redirect("/login")
+            user, pw = field("user").strip(), field("pw")
+            if not USER_RE.fullmatch(user):
+                return self.send(200, setup_page("User name: 1-64 letters, digits, dot, dash, underscore or @."), html_page)
+            if len(pw) < MIN_PW:
+                return self.send(200, setup_page(f"The password needs at least {MIN_PW} characters."), html_page)
+            if pw != field("pw2"):
+                return self.send(200, setup_page("The two passwords are different."), html_page)
+            key = create_login(user, pw)
+            if not key:
+                return self.redirect("/login")  # someone else was a moment faster
+            log(f"web login created for user {user}")
+            return self.redirect("/", self.session_cookie(make_session(user, key), SESSION_DAYS * 86400))
+        # /login
+        login = get_login()
+        if not login:
+            return self.redirect("/setup")
+        addr = self.client_address[0]
+        if not take_attempt(addr):
+            return self.send(429, login_page("Too many failed sign-ins. Wait 15 minutes."), html_page)
+        user, pw = field("user").strip(), field("pw")
+        if hmac.compare_digest(user.encode(), login[0].encode()) & check_pw(pw, login[1]):
+            with FAILS_LOCK:
+                FAILS.pop(addr, None)
+            return self.redirect("/", self.session_cookie(make_session(login[0], login[2]), SESSION_DAYS * 86400))
+        log(f"web sign-in failed from {addr}")
+        return self.send(200, login_page("Wrong user name or password."), html_page)
 
     def same_origin(self):
         """Refuse form posts that come from another site."""
@@ -1734,6 +1974,8 @@ class Web(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n) or b"{}")
 
     def do_GET(self):
+        if self.path in ("/setup", "/login"):
+            return self.login_get()
         if self.path in ("/", "/index.html", "/settings", "/worker-setup") or self.path.startswith("/report.json"):
             if not self.ui_ok():
                 return
@@ -1780,13 +2022,16 @@ class Web(BaseHTTPRequestHandler):
             self.send(404, "not found")
 
     def do_POST(self):
+        if self.path in ("/setup", "/login", "/logout"):
+            return self.login_post()
         if self.path == "/settings":
             if not self.ui_ok():
                 return
             if not self.same_origin():
                 return self.send(403, "cross-site request refused")
-            n = int(self.headers.get("Content-Length") or 0)
-            form = urllib.parse.parse_qs(self.rfile.read(n).decode(), keep_blank_values=True)
+            form = self.read_form()
+            if form is None:
+                return
             return self.send(200, settings_page(save_settings(form)), "text/html; charset=utf-8")
         if not self.authed():
             return
@@ -1888,8 +2133,14 @@ def main():
     ap = argparse.ArgumentParser(description="Leanarr - seed-aware library shrinker")
     ap.add_argument("--scan", action="store_true", help="scan once, print the report, exit")
     ap.add_argument("--once", action="store_true", help="scan once and shrink everything eligible now (local worker)")
+    ap.add_argument("--reset-login", action="store_true",
+                    help="remove the web login; the next person to open the page creates a new one")
     a = ap.parse_args()
     init_db()
+    if a.reset_login:
+        reset_login()
+        print("Web login removed. The next person to open the page creates a new one.")
+        return
     log(f"Leanarr {VERSION} starting: mode={S('mode')} libraries={CONFIG['libraries']} local={S('local_worker')} "
         f"window={S('window')} remote={'on' if CONFIG['worker_token'] else 'off'} qbit_protection={S('qbit_protection')}")
     if a.scan or a.once:

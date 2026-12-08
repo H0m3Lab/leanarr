@@ -95,8 +95,8 @@ Status page: `http://<host>:8282` (also `/report.json`).
 | `QBIT_URL`, `QBIT_USER`, `QBIT_PASSWORD` | | qBittorrent WebUI (4.x and 5.x) |
 | `SONARR_URL`, `SONARR_API_KEY`, `RADARR_URL`, `RADARR_API_KEY` | | for the rescan after a replacement |
 | `LEANARR_DB`, `LEANARR_WORK_DIR`, `LEANARR_PORT` | `/config/leanarr.db`, `/work`, `8282` | storage / port |
-| `LEANARR_UI_PASSWORD` | | password for the web UI (any user name). Recommended. Without it the UI has no login: keep it on your home network |
-| `LEANARR_ALLOWED_HOSTS` | | without a UI password: extra host names the UI may be opened under (IP addresses and `localhost` always work) |
+| `LEANARR_UI_PASSWORD` | | optional, for older setups: a browser password (any user name) instead of the built-in login. Leave empty to use the built-in login |
+| `LEANARR_ALLOWED_HOSTS` | | extra host names the first-run "create admin login" page may be opened under (IP addresses and `localhost` always work) |
 | `LEANARR_WORKER_SOURCE` | `https://raw.githubusercontent.com/H0m3Lab/leanarr` | where Windows workers install and update from (HTTPS only), at the tag `v<this server's version>`; change only for a fork |
 
 **Seeding rules** (used only when releasing seeds) live in `seed_rules.json` next to the database
@@ -113,9 +113,17 @@ Most of these can also be changed live on the **Settings** page (`/settings`), s
 The "extra options" settings accept only encoder tuning options (`-tune`, `-rc`, `-b:v`, `-x265-params`, ...), each
 with one value; anything that names a file is refused, on the server and again on each worker.
 
-**Security:** set `LEANARR_UI_PASSWORD`. Without it anyone on your network can change the settings, and
-`/worker-setup` does not show the worker key (copy it from `.env`). Never expose port 8282 to the internet: the
-worker API is plain HTTP.
+**Login:** the first time anyone opens Leanarr, it asks to **create the admin login** (user name + password,
+at least 12 characters). **The first person to do this sets it**, so open Leanarr and create it right after the first
+start. Everyone after that gets a sign-in page. The password is stored only as a PBKDF2 hash; you stay signed in for
+30 days, and *sign out* signs out every browser. Forgot it? `docker exec leanarr python3 /app/leanarr.py --reset-login`
+(or the path of your install) removes it, and the next visitor creates a new one. Ten wrong sign-ins from one address lock
+sign-in for 15 minutes (behind a reverse proxy that is every client of the proxy: open Leanarr by IP meanwhile).
+`/health`, `/version`, `/download/*`
+and the worker API (`/api/worker/*`, worker token) stay outside the login on purpose.
+
+**Security:** never expose port 8282 to the internet: the worker API is plain HTTP. If you put Leanarr behind an
+https reverse proxy, pass `X-Forwarded-Proto` so the login cookie is marked Secure.
 
 ## Remote workers (optional)
 

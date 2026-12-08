@@ -28,6 +28,8 @@ jobs:
         run: python -m py_compile leanarr.py leanarr_worker.py
       - name: Ruff (errors and unused code only)
         run: pipx run ruff==0.8.4 check --select E9,F63,F7,F82,F401,F841 --target-version py312 .
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
       - name: Example config is valid JSON
         run: python -m json.tool seed_rules.example.json > /dev/null
 
