@@ -10,11 +10,15 @@
     1. Checks for an NVIDIA GPU (nvidia-smi).
     2. Installs Python 3.12 with winget if it's missing.
     3. Downloads ffmpeg (gyan.dev "release essentials" build, has NVENC) and checks its SHA-256.
-    4. Downloads the worker program from the Leanarr server and tests that ffmpeg can use NVENC.
-    5. Creates the scheduled task "Leanarr Worker": runs as SYSTEM at startup (no login needed),
-       restarts if it stops, and fetches the newest worker from the server each time it starts.
+    4. Downloads the worker program of the server's version from GitHub (HTTPS) and tests that ffmpeg can use NVENC.
+    5. Creates the scheduled task "Leanarr Worker": runs as LOCAL SERVICE (a low-rights Windows account, not an
+       administrator) at startup (no login needed) and restarts if it stops. At each start it asks the server which
+       version it runs and, if that differs, fetches exactly that release from GitHub (HTTPS). The Leanarr server
+       speaks plain HTTP, so it may only name a version number; it never supplies code.
 
-  Everything lives in C:\LeanarrWorker (log: C:\LeanarrWorker\worker.log).
+  Everything lives in C:\LeanarrWorker (log: C:\LeanarrWorker\logs\worker.log). The worker can write only to
+  app\ (its own program, for updates), work*\ and logs\; ffmpeg and the runner (which holds the key) are read-only
+  for it. Running this script again upgrades an older install (SYSTEM task, updates from the server) in place.
   The worker only talks to the Leanarr server: it downloads one video at a time, encodes it on the
   GPU and uploads the result. It never touches the media library or any network share.
   When jobs run is set on the Leanarr settings page ("Remote worker hours").
@@ -25,10 +29,17 @@ param(
     [Parameter(Mandatory)] [string]$Token,
     [Parameter(Mandatory)] [string]$Server,   # e.g. http://your-leanarr-host:8282 (the /worker-setup page fills it in)
     [ValidateSet('nvenc', 'x265', 'uhd')] [string]$Kind = 'nvenc',   # uhd = 4K worker (x265 + VMAF, no GPU needed)
-    [string]$Dir     = 'C:\LeanarrWorker'
+    [string]$Dir     = 'C:\LeanarrWorker',
+    [string]$Source  = 'https://raw.githubusercontent.com/H0m3Lab/leanarr'   # where the worker program comes from
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$Server = $Server.TrimEnd('/'); $Source = $Source.TrimEnd('/')
+if ($Source -notmatch '^https://') { throw '-Source must be an https:// address.' }
+foreach ($v in @($Server, $Source, $Token, $Dir)) {
+    if ($v -match "['`"``$]") { throw "Quotes, backticks and `$ are not allowed in -Server, -Source, -Token or -Dir." }
+}
 
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -38,9 +49,11 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 $sfx      = if ($Kind -eq 'uhd') { '-4k' } else { '' }
 $TaskName = if ($Kind -eq 'uhd') { 'Leanarr 4K Worker' } else { 'Leanarr Worker' }
 $Work     = "$Dir\work$sfx"
-$LogFile  = "$Dir\worker$sfx.log"
+$LogFile  = "$Dir\logs\worker$sfx.log"
 $Name     = if ($Kind -eq 'uhd') { "$env:COMPUTERNAME-4K" } else { $env:COMPUTERNAME }
-New-Item -ItemType Directory -Force -Path $Dir, $Work | Out-Null
+New-Item -ItemType Directory -Force -Path $Dir, $Work, "$Dir\app", "$Dir\logs" | Out-Null
+# an older install runs as SYSTEM and holds its files open: stop it first (it is re-created below)
+if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName $TaskName }
 if ($Kind -eq 'uhd') {
     $free = (Get-PSDrive ($Dir.Substring(0, 1))).Free / 1GB
     Write-Host ("Free space on {0}: {1:N0} GB (a 4K movie needs up to ~2x its size while it is worked on)" -f $Dir.Substring(0, 2), $free)
@@ -59,7 +72,10 @@ function Find-Python {
     foreach ($c in @("$env:ProgramFiles\Python312\python.exe", "$env:ProgramFiles\Python313\python.exe")) {
         if (Test-Path $c) { return $c }
     }
-    $py = Get-Command python.exe -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch 'WindowsApps' } | Select-Object -First 1
+    # LOCAL SERVICE cannot read a per-user install (C:\Users\...): only a machine-wide Python will do
+    $py = Get-Command python.exe -ErrorAction SilentlyContinue |
+          Where-Object { $_.Source -notmatch 'WindowsApps' -and $_.Source -notlike "$env:SystemDrive\Users\*" } |
+          Select-Object -First 1
     if ($py) { return $py.Source }
     return $null
 }
@@ -114,9 +130,19 @@ if ($Kind -eq 'nvenc' -and -not ((& $ffmpeg -hide_banner -encoders) -match 'hevc
     throw 'This ffmpeg build has no hevc_nvenc encoder.'
 }
 
-# 4. worker program from the server + a real NVENC test (2 seconds of test video)
-Invoke-WebRequest "$Server/download/leanarr_worker.py" -OutFile "$Dir\leanarr_worker.py" -UseBasicParsing
-Write-Host "Worker downloaded from $Server"
+# 4. worker program: the release on GitHub (HTTPS) that matches the server's version, + a real NVENC test
+#    The server (plain HTTP) only names the version; a reply that is not a plain version number is refused.
+try { $ver = ([string](Invoke-RestMethod "$Server/version" -TimeoutSec 15)).Trim() } catch { $ver = '' }
+if ($ver -notmatch '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$') {
+    throw "The Leanarr server at $Server did not report its version (needs Leanarr 0.7.2 or newer, and the right address)."
+}
+# admin-only copy for the tests below; the task's own copy goes to app\ (which the worker may update)
+Invoke-WebRequest "$Source/v$ver/leanarr_worker.py" -OutFile "$Dir\leanarr_worker.py" -UseBasicParsing
+if (-not (Select-String -Path "$Dir\leanarr_worker.py" -SimpleMatch "VERSION = `"$ver`"" -Quiet)) {
+    Remove-Item "$Dir\leanarr_worker.py" -Force
+    throw "The worker from $Source/v$ver is not version $ver."
+}
+Write-Host "Worker $ver downloaded from $Source"
 if ($Kind -eq 'uhd') {
     # the same check the worker runs at every start: an x265 encode + a VMAF measurement with the 4K model
     & $python "$Dir\leanarr_worker.py" --server $Server --token $Token --kind uhd --ffmpeg $ffmpeg --work-dir $Work --selftest
@@ -131,23 +157,49 @@ if ($Kind -eq 'nvenc') {
     Write-Host 'NVENC test encode: OK'
 }
 
-# 5. runner (self-updating) + scheduled task
-$runner = @"
-# Leanarr worker runner (created by Setup-LeanarrWorker.ps1). Fetches the newest worker, then runs it.
-try { Invoke-WebRequest '$Server/download/leanarr_worker.py' -OutFile '$Dir\leanarr_worker.py.new' -UseBasicParsing -TimeoutSec 30
-      Move-Item '$Dir\leanarr_worker.py.new' '$Dir\leanarr_worker.py' -Force } catch { }
-& '$python' '$Dir\leanarr_worker.py' --server '$Server' --token '$Token' --kind '$Kind' --name '$Name' ``
-    --ffmpeg '$ffmpeg' --work-dir '$Work' --log-file '$LogFile'
-"@
+# 5. runner + scheduled task (LOCAL SERVICE)
+Copy-Item "$Dir\leanarr_worker.py" "$Dir\app\leanarr_worker.py" -Force
+$runner = @'
+# Leanarr worker runner (written by Setup-LeanarrWorker.ps1; runs as LOCAL SERVICE, not SYSTEM).
+# Updates come only from the GitHub release (HTTPS) matching the version the server reports. The server speaks
+# plain HTTP, so its answer may only be a version number like 1.2.3; it can never supply code.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = 'SilentlyContinue'
+$py = '__DIR__\app\leanarr_worker.py'
+try {
+    $want = ([string](Invoke-RestMethod '__SERVER__/version' -TimeoutSec 15)).Trim()
+    $have = ''
+    $m = Select-String -Path $py -Pattern '^VERSION = "([0-9.]+)"' | Select-Object -First 1
+    if ($m) { $have = $m.Matches[0].Groups[1].Value }
+    if ($want -match '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$' -and $want -ne $have) {
+        Invoke-WebRequest "__SOURCE__/v$want/leanarr_worker.py" -OutFile "$py.new" -UseBasicParsing -TimeoutSec 60
+        if (Select-String -Path "$py.new" -SimpleMatch "VERSION = `"$want`"" -Quiet) { Move-Item "$py.new" $py -Force }
+        else { Remove-Item "$py.new" -Force }
+    }
+} catch { }
+& '__PYTHON__' $py --server '__SERVER__' --token '__TOKEN__' --kind '__KIND__' --name '__NAME__' `
+    --ffmpeg '__FFMPEG__' --work-dir '__WORK__' --log-file '__LOG__'
+'@
+foreach ($kv in @{ '__DIR__' = $Dir; '__SERVER__' = $Server; '__SOURCE__' = $Source; '__PYTHON__' = $python;
+                   '__TOKEN__' = $Token; '__KIND__' = $Kind; '__NAME__' = $Name; '__FFMPEG__' = $ffmpeg;
+                   '__WORK__' = $Work; '__LOG__' = $LogFile }.GetEnumerator()) {
+    $runner = $runner.Replace($kv.Key, $kv.Value.Replace("'", "''"))
+}
 Set-Content -Path "$Dir\run$sfx.ps1" -Value $runner -Encoding UTF8
-# the token is in run*.ps1: only SYSTEM and Administrators may read it
-icacls $Dir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' | Out-Null
+
+# Rights: SYSTEM + Administrators full; LOCAL SERVICE (S-1-5-19) read + run everywhere (incl. run*.ps1 with the key),
+# write only in app\ (its program, for updates), work*\ and logs\. ffmpeg stays read-only for it: this script
+# runs ffmpeg as administrator. Applied to every file so an older install's leftovers get the same rights.
+icacls $Dir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' /T /C /Q | Out-Null
+foreach ($w in @("$Dir\app", "$Dir\logs", $Work)) {
+    icacls $w /grant '*S-1-5-19:(OI)(CI)M' /T /C /Q | Out-Null
+}
 
 $action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Dir\run$sfx.ps1`""
 $trigger  = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
             -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 5) -ExecutionTimeLimit ([TimeSpan]::Zero)
-$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+$principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\LOCAL SERVICE' -LogonType ServiceAccount -RunLevel Limited
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 Start-Sleep 8

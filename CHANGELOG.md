@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-08
+
+### Security
+- Windows workers ran as SYSTEM and re-downloaded their program from the Leanarr server over plain HTTP at every
+  start, so anyone on the network who could answer in the server's place could run code with full control of the
+  worker PC. Now:
+  - the installer and the worker program come only from the GitHub release matching the server's version
+    (HTTPS). The server only reports its version (new `GET /version`); an answer that is not a plain version
+    number is ignored, and a download is used only if it carries that version;
+  - the scheduled task runs as LOCAL SERVICE instead of SYSTEM. It can write only to `app\` (its program),
+    `work*\` and `logs\`; ffmpeg and the runner holding the key are read-only for it;
+  - logs moved to `C:\LeanarrWorker\logs\`.
+  **Upgrade:** after updating the server, run the `/worker-setup` command again on each Windows worker
+  (it replaces the old task in place).
+
+### Added
+- `LEANARR_WORKER_SOURCE`: install/update source for Windows workers (HTTPS only; default: this repository).
+
 ## [0.7.1] - 2026-12-08
 
 ### Added
@@ -130,7 +148,10 @@ First public release.
 - Docker image, example Compose file, `.env.example`, MIT license.
 - Project docs (CLAUDE.md, this changelog) and CI (lint, Docker build, secret scan).
 
-[Unreleased]: https://github.com/H0m3Lab/leanarr/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/H0m3Lab/leanarr/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/H0m3Lab/leanarr/compare/v0.7.1...v0.7.2
+[0.7.1]: https://github.com/H0m3Lab/leanarr/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/H0m3Lab/leanarr/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/H0m3Lab/leanarr/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/H0m3Lab/leanarr/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/H0m3Lab/leanarr/compare/v0.3.0...v0.4.0

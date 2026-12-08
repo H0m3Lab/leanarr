@@ -97,6 +97,7 @@ Status page: `http://<host>:8282` (also `/report.json`).
 | `LEANARR_DB`, `LEANARR_WORK_DIR`, `LEANARR_PORT` | `/config/leanarr.db`, `/work`, `8282` | storage / port |
 | `LEANARR_UI_PASSWORD` | | password for the web UI (any user name). Recommended. Without it the UI has no login: keep it on your home network |
 | `LEANARR_ALLOWED_HOSTS` | | without a UI password: extra host names the UI may be opened under (IP addresses and `localhost` always work) |
+| `LEANARR_WORKER_SOURCE` | `https://raw.githubusercontent.com/H0m3Lab/leanarr` | where Windows workers install and update from (HTTPS only), at the tag `v<this server's version>`; change only for a fork |
 
 **Seeding rules** (used only when releasing seeds) live in `seed_rules.json` next to the database
 (`/config/seed_rules.json`, or set `LEANARR_SEED_RULES` to another path). One entry per tracker: the tracker
@@ -122,7 +123,11 @@ Other PCs can encode for Leanarr, e.g. one with an NVIDIA GPU (NVENC) or spare C
 Leanarr for a job over HTTP, downloads the source, encodes, and uploads the result. Leanarr itself still does
 every safety step: the seeding check, the verification and the replacement. Set `LEANARR_WORKER_TOKEN`, open
 `/worker-setup` on the status page, and run the one-line installer it shows in an administrator PowerShell
-on the Windows PC (it installs Python + ffmpeg, tests NVENC and creates a scheduled task). Any other OS:
+on the Windows PC (it installs Python + ffmpeg, tests NVENC and creates a scheduled task). The task runs as the
+low-rights account LOCAL SERVICE, not as an administrator. The installer and the worker program come from the GitHub
+release matching the server's version (HTTPS); the Leanarr server only tells a worker which version to fetch, so
+someone on the network cannot feed a worker code. To upgrade an older worker (SYSTEM task, updates from the
+server), run the installer command again. Any other OS:
 `python3 leanarr_worker.py --server http://<leanarr-host>:8282 --token <token> --kind nvenc|x265`.
 
 ## Install

@@ -26,7 +26,7 @@ import argparse, base64, datetime as dt, hmac, html, ipaddress, json, math, os, 
 import urllib.error, urllib.parse, urllib.request, http.cookiejar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 
 
 def env(name, default):
@@ -47,6 +47,8 @@ CONFIG = {
     # extra host names the web UI may be opened under when no UI password is set (IP addresses and localhost
     # always work); any other name is refused, so a DNS-rebinding page cannot reach the UI
     "allowed_hosts": [h.strip().lower() for h in env("LEANARR_ALLOWED_HOSTS", "").split(",") if h.strip()],
+    # Windows workers install and update only from here (HTTPS), at the tag of this server's VERSION
+    "worker_source": env("LEANARR_WORKER_SOURCE", "https://raw.githubusercontent.com/H0m3Lab/leanarr").rstrip("/"),
     "qbit_url": env("QBIT_URL", "http://qbittorrent:8080").rstrip("/"),
     "qbit_user": env("QBIT_USER", ""),
     "qbit_password": env("QBIT_PASSWORD", ""),
@@ -1566,8 +1568,15 @@ def worker_setup_page(host):
                     "set LEANARR_WORKER_TOKEN on the server first.</div>")
     # the token guards the whole worker API: only show it when the page itself is behind a login
     token = CONFIG["worker_token"] if CONFIG["ui_password"] else "PASTE-LEANARR_WORKER_TOKEN-HERE"
-    cmd = (f"$s = Invoke-RestMethod {server}/download/Setup-LeanarrWorker.ps1; "
-           f"& ([scriptblock]::Create($s)) -Server '{server}' -Token '{token}'")
+    if not CONFIG["worker_source"].startswith("https://"):
+        return page("Add a GPU worker", "<h1>Add a GPU worker</h1><div class='warn'>LEANARR_WORKER_SOURCE must be an "
+                    "https:// address (workers only install and update over HTTPS).</div>")
+    # the installer comes from the release on GitHub (HTTPS), never from this plain-HTTP server
+    src = CONFIG["worker_source"]
+    cmd = ("[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; "
+           f"$s = Invoke-RestMethod {src}/v{VERSION}/Setup-LeanarrWorker.ps1; "
+           f"& ([scriptblock]::Create($s)) -Server '{server}' -Token '{token}'"
+           + ("" if src == "https://raw.githubusercontent.com/H0m3Lab/leanarr" else f" -Source '{src}'"))
     cmd_uhd = cmd + " -Kind uhd"
     token_note = "" if CONFIG["ui_password"] else (
         "<div class='warn'>The worker key is not shown because this page has no login (LEANARR_UI_PASSWORD). "
@@ -1588,18 +1597,21 @@ Right-click in the terminal window (or Ctrl+V), then <b>Enter</b>. Wait until it
 <b style='color:var(--acc)'>Leanarr Worker installed and started.</b> Then close the window.</div>
 <div class='row card'><b>4. Check it here</b><br>The worker shows up on the <a href='/'>status page</a> once it gets its
 first job (only in <b>shrink</b> mode and inside the "Remote worker hours" on the <a href='/settings'>settings page</a>).
-Its log on that PC: <code>C:\\LeanarrWorker\\worker.log</code>.</div>
+Its log on that PC: <code>C:\\LeanarrWorker\\logs\\worker.log</code>.</div>
 <div class='row card'><b>4K worker (optional, any fast CPU, no graphics card needed)</b><br>
 Takes the 4K mode's heavy work (quality tests, x265 encode, quality check) off this server. Same steps, this command
-(it can run next to a GPU worker on the same PC: own task "Leanarr 4K Worker", log <code>C:\\LeanarrWorker\\worker-4k.log</code>).
+(it can run next to a GPU worker on the same PC: own task "Leanarr 4K Worker", log <code>C:\\LeanarrWorker\\logs\\worker-4k.log</code>).
 Needs about twice the size of the biggest 4K movie free on C:.
 <textarea id='cmd4k' readonly rows='4' style='width:100%;font:13px monospace;margin:6px 0'>{esc(cmd_uhd)}</textarea>
 <button onclick="navigator.clipboard.writeText(document.getElementById('cmd4k').value).then(()=>this.textContent='Copied!')">Copy</button>
 Then turn off "4K: encode on this server too" on the <a href='/settings'>settings page</a> if this server should not encode 4K itself.</div>
 <details class='row card'><summary><b>What the command does / how to remove it</b></summary>
-<p>It downloads <code>Setup-LeanarrWorker.ps1</code> from this server and runs it: checks the NVIDIA driver, installs
-Python 3.12 (winget), downloads ffmpeg (gyan.dev, checksum verified), does a 2-second GPU test, and creates the
-background task <b>Leanarr Worker</b> (starts with Windows, no login needed) in <code>C:\\LeanarrWorker</code>.
+<p>It downloads <code>Setup-LeanarrWorker.ps1</code> of this Leanarr version from GitHub (HTTPS) and runs it: checks the
+NVIDIA driver, installs Python 3.12 (winget), downloads ffmpeg (gyan.dev, checksum verified) and the worker (same GitHub
+release), does a 2-second GPU test, and creates the background task <b>Leanarr Worker</b> (starts with Windows, no
+login needed) in <code>C:\\LeanarrWorker</code>. The task runs as the low-rights Windows account LOCAL SERVICE, not as
+an administrator, and can only write to its own program, work and log folders. When this server is updated, the worker
+fetches the matching release from GitHub at its next start; it never runs code sent by this server.
 The PC only downloads one video at a time from this server, encodes it on the GPU and sends it back. It never
 touches the media library.</p>
 <p>Remove (admin terminal): <code>Unregister-ScheduledTask -TaskName "Leanarr Worker" -Confirm:$false;
@@ -1717,6 +1729,8 @@ class Web(BaseHTTPRequestHandler):
             return self.send(200, json.dumps(report_data(), default=str), "application/json")
         if self.path == "/health":
             return self.send(200, "ok")
+        if self.path == "/version":   # workers update to this release from worker_source (HTTPS), never from here
+            return self.send(200, VERSION)
         if self.path in ("/download/leanarr_worker.py", "/download/Setup-LeanarrWorker.ps1"):
             # remote workers fetch (and update) themselves here; the Windows installer too
             name = self.path.rsplit("/", 1)[1]
