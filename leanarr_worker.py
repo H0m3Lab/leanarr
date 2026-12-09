@@ -17,7 +17,27 @@ e.g. the gyan.dev "full" build).
 """
 import argparse, http.client, json, math, os, platform, re, shlex, shutil, ssl, subprocess, sys, tempfile, time, urllib.parse
 
-VERSION = "0.9.0"
+
+# Child processes (ffmpeg, ffprobe, mkvmerge, vmaf, dovi_tool) parse untrusted media files: they get only what they
+# need to run, never the app's keys and passwords (2026-12-09 audit).
+CHILD_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "TZ", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR",
+                  "SYSTEMDRIVE", "PATHEXT", "COMSPEC", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "USERPROFILE",
+                  "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES",
+                  "NVIDIA_DRIVER_CAPABILITIES")
+
+
+def child_env():
+    return {k: v for k, v in os.environ.items() if k.upper() in CHILD_ENV_KEYS}
+
+
+def run_child(cmd, **kw):
+    return subprocess.run(cmd, env=child_env(), **kw)
+
+
+def popen_child(cmd, **kw):
+    return subprocess.Popen(cmd, env=child_env(), **kw)
+
+VERSION = "0.9.1"
 
 
 LOG_FILE = None
@@ -125,7 +145,13 @@ EXTRA_OPTIONS = {
 }
 # x265-params keys that name files; refused along with any value containing a path character
 X265_FILE_KEYS = ("csv", "analysis", "qpfile", "zonefile", "scaling-list", "lambda-file", "recon", "dolby-vision-rpu",
-                  "dhdr10-info", "film-grain", "aom-film-grain")
+                  "dhdr10-info", "film-grain", "aom-film-grain", "stats", "abr-ladder", "nalu-file")
+
+
+def x265_file_key(text):
+    """True if any entry of a colon-separated x265 parameter list names an option that reads or writes a file.
+    Each entry is parsed on its own (key[=value]); before 2026-12-09 a flag without '=' shifted the check past it."""
+    return any(item.split("=", 1)[0].strip().lower().startswith(X265_FILE_KEYS) for item in (text or "").split(":"))
 
 
 def extra_problem(text):
@@ -143,8 +169,7 @@ def extra_problem(text):
             return f"{opt} needs a value"
         if any(ch in val for ch in "/\\\n\r\0"):
             return f"{opt}: value must not contain a path"
-        if opt == "-x265-params" and any(k.strip().lower().startswith(X265_FILE_KEYS)
-                                         for k in re.split(r"[:=]", val)[::2]):
+        if opt == "-x265-params" and x265_file_key(val):
             return "-x265-params: options that read or write files are not allowed"
     return None
 
@@ -154,7 +179,7 @@ def x265_params_problem(text):
     text = text or ""
     if not re.fullmatch(r"[A-Za-z0-9=:,.()_+-]*", text):
         return "only letters, digits and = : , . ( ) _ + - are allowed"
-    if any(k.strip().lower().startswith(X265_FILE_KEYS) for k in re.split(r"[:=]", text)[::2]):
+    if x265_file_key(text):
         return "options that read or write files are not allowed"
     return None
 
@@ -234,7 +259,7 @@ def run_job(srv, job, args):
         srv.download(jid, src)
         log(f"job {jid}: downloaded in {time.time() - t0:.0f} s - encoding ({args.kind})")
         t1 = time.time()
-        p = subprocess.run(build_cmd(args.ffmpeg, src, out, job, args.kind), capture_output=True, text=True)
+        p = run_child(build_cmd(args.ffmpeg, src, out, job, args.kind), capture_output=True, text=True)
         if p.returncode != 0:
             raise RuntimeError("ffmpeg: " + p.stderr.strip()[-400:])
         mins = (time.time() - t1) / 60
@@ -275,7 +300,7 @@ def keep_awake(on):
 
 
 def ff(args, cmd, timeout=None, cwd=None):
-    p = subprocess.run([args.ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error"] + cmd, capture_output=True,
+    p = run_child([args.ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error"] + cmd, capture_output=True,
                        text=True, timeout=timeout, cwd=cwd, **low_priority())
     if p.returncode != 0:
         raise RuntimeError("ffmpeg: " + p.stderr.strip()[-400:])
@@ -328,8 +353,8 @@ def vmaf(args, src, t, length, dist, dist_t, tag):
 
 
 def check_uhd_tools(args):
-    enc = subprocess.run([args.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
-    flt = subprocess.run([args.ffmpeg, "-hide_banner", "-filters"], capture_output=True, text=True).stdout
+    enc = run_child([args.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    flt = run_child([args.ffmpeg, "-hide_banner", "-filters"], capture_output=True, text=True).stdout
     if "libx265" not in enc or "libvmaf" not in flt:
         sys.exit("this ffmpeg has no libx265 encoder or libvmaf filter (the 4K worker needs both)")
     os.makedirs(args.work_dir, exist_ok=True)
@@ -400,7 +425,7 @@ def run_uhd(srv, job, args):
         total = max(1, int(plan["duration"] * plan.get("fps", 23.976)))
         t1, last_note, last_line = time.time(), 0, 0
         with open(out + ".err", "w") as err:
-            p = subprocess.Popen([args.ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error", "-nostats", "-progress", "pipe:1",
+            p = popen_child([args.ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error", "-nostats", "-progress", "pipe:1",
                                   "-i", src, "-map", "0:v:0"] + x265_args(chosen, plan) + ["-f", "matroska", out],
                                  stdout=subprocess.PIPE, stderr=err, text=True, **low_priority())
             for line in p.stdout:
@@ -482,7 +507,7 @@ def main():
         sys.exit(str(e))
     log(f"Leanarr worker {VERSION} '{args.name}' ({args.kind}) -> {args.server}, work dir {args.work_dir}")
     if args.kind == "nvenc":
-        enc = subprocess.run([args.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+        enc = run_child([args.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
         if "hevc_nvenc" not in enc:
             sys.exit("this ffmpeg has no hevc_nvenc encoder (install an ffmpeg build with NVIDIA support)")
     if args.kind == "uhd":

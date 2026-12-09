@@ -131,5 +131,45 @@ class SetupPage(unittest.TestCase):
             self.assertIn("-AllowHttp", page)
 
 
+class X265FileOptions(unittest.TestCase):
+    """Antigravity audit 2026-12-09: the file-option check split on ':' and '=' and looked at every second word, so a
+    flag without '=' (no-sao:csv=out.csv) moved csv out of view; stats/abr-ladder/nalu-file were not on the list."""
+    BAD = ["no-sao:csv=/tmp/x.csv", ":csv=x", "stats=a.log", "abr-ladder=x.txt", "nalu-file=x", "no-sao:CSV=x",
+           "aq-mode=3:no-sao:analysis-save=x"]
+    GOOD = ["aq-mode=3:no-sao", "hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)"]
+
+    def test_every_copy_refuses_file_options(self):
+        for mod in (L, W):
+            for t in self.BAD:
+                self.assertTrue(mod.x265_params_problem(t), f"{mod.__name__} x265 {t}")
+                self.assertTrue(mod.extra_problem("-x265-params " + t), f"{mod.__name__} extra {t}")
+            for t in self.GOOD:
+                self.assertIsNone(mod.x265_params_problem(t), f"{mod.__name__} {t}")
+
+    def test_both_copies_share_one_list(self):
+        self.assertEqual(L.X265_FILE_KEYS, W.X265_FILE_KEYS)
+
+
+class ChildEnvironment(unittest.TestCase):
+    """Antigravity audit 2026-12-09: ffmpeg/ffprobe/mkvmerge parse untrusted files and inherited every key."""
+    SECRETS = {"QBIT_PASSWORD": "q", "SONARR_API_KEY": "s", "RADARR_API_KEY": "r", "LEANARR_WORKER_TOKEN": "w",
+               "LEANARR_UI_PASSWORD": "u"}
+
+    def test_children_never_get_the_keys(self):
+        for mod in (L, W):
+            with mock.patch.dict(os.environ, self.SECRETS):
+                env = mod.child_env()
+            self.assertIn("PATH", env)
+            self.assertFalse(set(self.SECRETS) & set(env), mod.__name__)
+
+    def test_every_child_process_goes_through_child_env(self):
+        here = os.path.join(os.path.dirname(__file__), "..")
+        for name in ("leanarr.py", "leanarr_worker.py"):
+            with open(os.path.join(here, name), encoding="utf-8") as f:
+                src = f.read()
+            self.assertEqual(src.count("subprocess.run("), 1, name)    # only inside run_child()
+            self.assertEqual(src.count("subprocess.Popen("), 1, name)  # only inside popen_child()
+
+
 if __name__ == "__main__":
     unittest.main()

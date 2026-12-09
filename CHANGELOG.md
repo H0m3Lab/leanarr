@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-09
+
+### Security
+- The file-option check on x265 parameters (4K setting, `-x265-params` in extra options, and the worker's own check)
+  looked at every second word after splitting on `:` and `=`, so a flag without a value (`no-sao:csv=out.csv`) hid
+  the next option. Each entry is now checked on its own, and `stats`, `abr-ladder` and `nalu-file` are refused too.
+- ffmpeg, ffprobe, mkvmerge, vmaf and dovi_tool (which read untrusted media files) no longer inherit the app's keys
+  and passwords: server and worker start them with a minimal environment.
+
 ## [0.9.0] - 2026-12-09
 
 ### Added

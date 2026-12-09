@@ -27,7 +27,27 @@ import subprocess, threading, time
 import urllib.error, urllib.parse, urllib.request, http.cookiejar, http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.9.0"
+
+# Child processes (ffmpeg, ffprobe, mkvmerge, vmaf, dovi_tool) parse untrusted media files: they get only what they
+# need to run, never the app's keys and passwords (2026-12-09 audit).
+CHILD_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "TZ", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR",
+                  "SYSTEMDRIVE", "PATHEXT", "COMSPEC", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "USERPROFILE",
+                  "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES",
+                  "NVIDIA_DRIVER_CAPABILITIES")
+
+
+def child_env():
+    return {k: v for k, v in os.environ.items() if k.upper() in CHILD_ENV_KEYS}
+
+
+def run_child(cmd, **kw):
+    return subprocess.run(cmd, env=child_env(), **kw)
+
+
+def popen_child(cmd, **kw):
+    return subprocess.Popen(cmd, env=child_env(), **kw)
+
+VERSION = "0.9.1"
 
 
 def env(name, default):
@@ -278,7 +298,13 @@ EXTRA_OPTIONS = {
 }
 # x265-params keys that name files; refused along with any value containing a path character
 X265_FILE_KEYS = ("csv", "analysis", "qpfile", "zonefile", "scaling-list", "lambda-file", "recon", "dolby-vision-rpu",
-                  "dhdr10-info", "film-grain", "aom-film-grain")
+                  "dhdr10-info", "film-grain", "aom-film-grain", "stats", "abr-ladder", "nalu-file")
+
+
+def x265_file_key(text):
+    """True if any entry of a colon-separated x265 parameter list names an option that reads or writes a file.
+    Each entry is parsed on its own (key[=value]); before 2026-12-09 a flag without '=' shifted the check past it."""
+    return any(item.split("=", 1)[0].strip().lower().startswith(X265_FILE_KEYS) for item in (text or "").split(":"))
 
 
 def extra_problem(text):
@@ -296,8 +322,7 @@ def extra_problem(text):
             return f"{opt} needs a value"
         if any(ch in val for ch in "/\\\n\r\0"):
             return f"{opt}: value must not contain a path"
-        if opt == "-x265-params" and any(k.strip().lower().startswith(X265_FILE_KEYS)
-                                         for k in re.split(r"[:=]", val)[::2]):
+        if opt == "-x265-params" and x265_file_key(val):
             return "-x265-params: options that read or write files are not allowed"
     return None
 
@@ -307,7 +332,7 @@ def x265_params_problem(text):
     text = text or ""
     if not re.fullmatch(r"[A-Za-z0-9=:,.()_+-]*", text):
         return "only letters, digits and = : , . ( ) _ + - are allowed"
-    if any(k.strip().lower().startswith(X265_FILE_KEYS) for k in re.split(r"[:=]", text)[::2]):
+    if x265_file_key(text):
         return "options that read or write files are not allowed"
     return None
 
@@ -341,7 +366,7 @@ def gb(x):
 
 # ------------------------------------------------------------------ probing + classification
 def ffprobe(path):
-    out = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path],
+    out = run_child(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path],
                          capture_output=True, text=True, timeout=300)
     if out.returncode != 0:
         raise RuntimeError(out.stderr.strip()[:300] or "ffprobe failed")
@@ -926,7 +951,7 @@ def finalize(row, tmp, t0, who):
                 tinfo = ffprobe(tmp)
                 plan, reason, auds = current_plan(final, tinfo)
                 if plan:
-                    p = subprocess.run(tidy_cmd(tmp, part, plan, auds), capture_output=True, text=True)
+                    p = run_child(tidy_cmd(tmp, part, plan, auds), capture_output=True, text=True)
                     problem = f"ffmpeg: {p.stderr.strip()[-200:]}" if p.returncode != 0 else tidy_verify(tinfo, part, plan, auds)
                     if problem:
                         log(f"  audio step skipped during shrink ({problem}); the audio worker retries later")
@@ -1031,7 +1056,7 @@ def local_worker(once=False):
                 tmp = os.path.join(CONFIG["work_dir"], f"local-{row['id']}.mkv")
                 log(f"ENCODE [local x265 crf {file_q('x265_crf', row)} {S('x265_preset')}] {row['path']} ({gb(row['size'])})")
                 t0 = time.time()
-                p = subprocess.run(x265_cmd(row["path"], tmp, row, ffprobe(row["path"])), capture_output=True, text=True)
+                p = run_child(x265_cmd(row["path"], tmp, row, ffprobe(row["path"])), capture_output=True, text=True)
                 result = (f"failed: ffmpeg: {p.stderr.strip()[-300:]}" if p.returncode != 0 else finalize(row, tmp, t0, "local"))
                 if os.path.exists(tmp):
                     os.remove(tmp)
@@ -1091,7 +1116,7 @@ def tidy_verify(src_info, out_path, plan, auds):
     if plan["dolby_src"] is not None:
         # decode 30 s of the new track from the middle; only errors of that decoder count
         # (the null muxer and the video decoder print harmless warnings for many Blu-ray files)
-        p = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-ss", str(int(d_out / 2)), "-t", "30",
+        p = run_child(["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-ss", str(int(d_out / 2)), "-t", "30",
                             "-i", out_path, "-map", "0:a:0", "-vn", "-sn", "-dn", "-f", "null", "-"],
                            capture_output=True, text=True, timeout=600)
         bad = [x for x in p.stderr.splitlines() if x.startswith(f"[{codec} @") or "Error while decoding" in x]
@@ -1121,7 +1146,7 @@ def tidy_file(row):
     try:
         log(f"AUDIO [{reason}] {src} ({gb(row['size'])})")
         t0 = time.time()
-        p = subprocess.run(tidy_cmd(src, part, plan, auds), capture_output=True, text=True)
+        p = run_child(tidy_cmd(src, part, plan, auds), capture_output=True, text=True)
         if p.returncode != 0:
             return f"failed: ffmpeg: {p.stderr.strip()[-300:]}"
         problem = tidy_verify(info, part, plan, auds)
@@ -1186,7 +1211,7 @@ def audio_worker():
 # ------------------------------------------------------------------ 4K mode (x265 on this server, quality-checked)
 def run(cmd, timeout=None):
     """Run a command, raise with the end of its error output if it fails."""
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    p = run_child(cmd, capture_output=True, text=True, timeout=timeout)
     if p.returncode != 0:
         name = cmd[3] if cmd[0] == "nice" else cmd[0]
         raise RuntimeError(f"{os.path.basename(name)}: {(p.stderr or p.stdout).strip()[-300:]}")
@@ -1250,7 +1275,7 @@ def vmaf_score(src, t, length, dist, dist_t, work, tag):
             os.remove(f)
     os.mkfifo(ref_f)
     os.mkfifo(dis_f)
-    dec = lambda inp, ss, fifo: subprocess.Popen(  # noqa: E731
+    dec = lambda inp, ss, fifo: popen_child(  # noqa: E731
         ["nice", "-n", CONFIG["nice"], "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-ss", f"{ss:.3f}", "-i", inp,
          "-t", f"{length:.3f}", "-map", "0:v:0", "-pix_fmt", "yuv420p10le", "-fps_mode", "passthrough",
          "-strict", "-1", "-f", "yuv4mpegpipe",
@@ -1384,10 +1409,10 @@ def uhd_assemble(row, video, work):
     try:
         if dvp:
             # Dolby Vision: take the RPU (profile 7 -> 8.1), put it into the new stream, frame counts must match
-            ext = subprocess.Popen(["nice", "-n", CONFIG["nice"], "ffmpeg", "-hide_banner", "-nostdin", "-v", "error",
+            ext = popen_child(["nice", "-n", CONFIG["nice"], "ffmpeg", "-hide_banner", "-nostdin", "-v", "error",
                                     "-i", src, "-map", "0:v:0", "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", "-"],
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            dv = subprocess.run(["nice", "-n", CONFIG["nice"], "dovi_tool"] + (["-m", "2"] if dvp == 7 else [])
+            dv = run_child(["nice", "-n", CONFIG["nice"], "dovi_tool"] + (["-m", "2"] if dvp == 7 else [])
                                 + ["extract-rpu", "-", "-o", rpu], stdin=ext.stdout, capture_output=True, text=True)
             ext.stdout.close()
             ext.wait()
@@ -1405,7 +1430,7 @@ def uhd_assemble(row, video, work):
             mk += ["--default-duration", f"0:{v.get('r_frame_rate') or '24000/1001'}p", hevc_dv]
         else:
             mk += [video]
-        p = subprocess.run(mk + ["--no-video", src], capture_output=True, text=True)
+        p = run_child(mk + ["--no-video", src], capture_output=True, text=True)
         if p.returncode not in (0, 1):   # 1 = warnings only
             return None, f"failed: mkvmerge: {(p.stdout + p.stderr).strip()[-200:]}"
         ov = main_video(ffprobe(tmp))
