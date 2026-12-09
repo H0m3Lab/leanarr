@@ -186,6 +186,17 @@ class LoginTest(unittest.TestCase):
         self.assertEqual(self.req("GET", "/", headers={"Authorization": auth})[0], 200)
         self.assertEqual(self.req("GET", "/login")[1], "/")
 
+    def test_basic_auth_attempt_limit(self):
+        import base64
+        L.CONFIG["ui_password"] = "right-password-1"
+        auth = lambda pw: {"Authorization": "Basic " + base64.b64encode(f"x:{pw}".encode()).decode()}
+        for _ in range(5):
+            self.assertEqual(self.req("GET", "/", headers=auth("right-password-1"))[0], 200)
+        codes = [self.req("GET", "/", headers=auth("wrong"))[0] for _ in range(L.MAX_FAILS + 2)]
+        self.assertEqual(codes[:L.MAX_FAILS], [401] * L.MAX_FAILS)
+        self.assertEqual(codes[-1], 429)
+        self.assertEqual(self.req("GET", "/", headers=auth("right-password-1"))[0], 429)
+
     def test_session_helpers(self):
         login = ("admin", "", "ab" * 32)
         good = L.make_session("admin", login[2])

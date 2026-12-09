@@ -135,7 +135,9 @@ class X265FileOptions(unittest.TestCase):
     """Antigravity audit 2026-12-09: the file-option check split on ':' and '=' and looked at every second word, so a
     flag without '=' (no-sao:csv=out.csv) moved csv out of view; stats/abr-ladder/nalu-file were not on the list."""
     BAD = ["no-sao:csv=/tmp/x.csv", ":csv=x", "stats=a.log", "abr-ladder=x.txt", "nalu-file=x", "no-sao:CSV=x",
-           "aq-mode=3:no-sao:analysis-save=x"]
+           "aq-mode=3:no-sao:analysis-save=x",
+           # Claude audit 2026-12-09: the key as x265 reads it, not as written
+           "aq-mode=3:--csv=x.csv", "lambda_file=x", "'csv'=x", "\"csv\"=x", "Scaling_List=x", "no-csv=x", "a\\:csv=x"]
     GOOD = ["aq-mode=3:no-sao", "hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)"]
 
     def test_every_copy_refuses_file_options(self):

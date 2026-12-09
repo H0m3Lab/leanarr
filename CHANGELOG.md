@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-09
+
+### Security
+- The older `LEANARR_UI_PASSWORD` (basic auth) login had no attempt limit. Wrong passwords now count toward the
+  same limit as the sign-in page (then 429 for 15 minutes); the right password is never counted.
+- The x265 file-option check compared each key as written; x265 also accepts `--csv`, `lambda_file` and quoted
+  keys. Keys are now read the way x265 reads them, and quotes or backslashes in x265 params are refused.
+
 ## [0.9.1] - 2026-12-09
 
 ### Security

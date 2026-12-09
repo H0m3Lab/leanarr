@@ -47,7 +47,7 @@ def run_child(cmd, **kw):
 def popen_child(cmd, **kw):
     return subprocess.Popen(cmd, env=child_env(), **kw)
 
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 
 
 def env(name, default):
@@ -301,10 +301,19 @@ X265_FILE_KEYS = ("csv", "analysis", "qpfile", "zonefile", "scaling-list", "lamb
                   "dhdr10-info", "film-grain", "aom-film-grain", "stats", "abr-ladder", "nalu-file")
 
 
+def x265_key(item):
+    """One x265-params entry's key the way x265 reads it: quotes and a leading '--' dropped, '_' = '-', any case,
+    a 'no-' prefix removed (Claude audit 2026-12-09: '--csv=x', 'lambda_file=x', "'csv'=x" got past the plain match)."""
+    key = item.split("=", 1)[0].strip().strip("'\"").lstrip("-").replace("_", "-").lower()
+    return key[3:] if key.startswith("no-") else key
+
+
 def x265_file_key(text):
-    """True if any entry of a colon-separated x265 parameter list names an option that reads or writes a file.
+    """True if any entry of a colon-separated x265 parameter list names an option that reads or writes a file, or the
+    list contains quotes or backslashes (ffmpeg's option parser would rewrite it before x265 sees it).
     Each entry is parsed on its own (key[=value]); before 2026-12-09 a flag without '=' shifted the check past it."""
-    return any(item.split("=", 1)[0].strip().lower().startswith(X265_FILE_KEYS) for item in (text or "").split(":"))
+    text = text or ""
+    return any(c in text for c in "'\"\\") or any(x265_key(i).startswith(X265_FILE_KEYS) for i in text.split(":"))
 
 
 def extra_problem(text):
@@ -2043,14 +2052,31 @@ class Web(BaseHTTPRequestHandler):
                 return True
             self.redirect("/login")
             return False
+        # LEANARR_UI_PASSWORD (older setups): the browser sends the header with every request, so only wrong
+        # passwords are counted, with the same limit as /login (2026-12-09 Claude audit).
+        # Proven: tests LoginTest.test_basic_auth_attempt_limit.
         got = self.headers.get("Authorization", "")
         if got.startswith("Basic "):
+            addr = self.client_address[0]
+            with FAILS_LOCK:
+                n, first = FAILS.get(addr, (0, 0))
+                locked = n >= MAX_FAILS and time.time() - first <= FAIL_WINDOW
+            if locked:
+                body = b"Too many failed sign-ins. Wait 15 minutes."
+                self.send_response(429)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return False
             try:
                 if hmac.compare_digest(base64.b64decode(got[6:]).decode("utf-8", "replace").split(":", 1)[-1]
                                        .encode(), pw.encode()):
                     return True
             except ValueError:
                 pass
+            take_attempt(addr)
+            log(f"web sign-in failed from {addr}")
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="Leanarr"')
         self.send_header("Content-Length", "0")

@@ -37,7 +37,7 @@ def run_child(cmd, **kw):
 def popen_child(cmd, **kw):
     return subprocess.Popen(cmd, env=child_env(), **kw)
 
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 
 
 LOG_FILE = None
@@ -148,10 +148,19 @@ X265_FILE_KEYS = ("csv", "analysis", "qpfile", "zonefile", "scaling-list", "lamb
                   "dhdr10-info", "film-grain", "aom-film-grain", "stats", "abr-ladder", "nalu-file")
 
 
+def x265_key(item):
+    """One x265-params entry's key the way x265 reads it: quotes and a leading '--' dropped, '_' = '-', any case,
+    a 'no-' prefix removed (Claude audit 2026-12-09: '--csv=x', 'lambda_file=x', "'csv'=x" got past the plain match)."""
+    key = item.split("=", 1)[0].strip().strip("'\"").lstrip("-").replace("_", "-").lower()
+    return key[3:] if key.startswith("no-") else key
+
+
 def x265_file_key(text):
-    """True if any entry of a colon-separated x265 parameter list names an option that reads or writes a file.
+    """True if any entry of a colon-separated x265 parameter list names an option that reads or writes a file, or the
+    list contains quotes or backslashes (ffmpeg's option parser would rewrite it before x265 sees it).
     Each entry is parsed on its own (key[=value]); before 2026-12-09 a flag without '=' shifted the check past it."""
-    return any(item.split("=", 1)[0].strip().lower().startswith(X265_FILE_KEYS) for item in (text or "").split(":"))
+    text = text or ""
+    return any(c in text for c in "'\"\\") or any(x265_key(i).startswith(X265_FILE_KEYS) for i in text.split(":"))
 
 
 def extra_problem(text):
