@@ -15,9 +15,9 @@ Options: --name (default: computer name), --work-dir, --ffmpeg/--ffprobe (paths)
 Only the Python standard library + ffmpeg are needed (Windows: an ffmpeg build with NVENC,
 e.g. the gyan.dev "full" build).
 """
-import argparse, http.client, json, math, os, platform, re, shlex, shutil, subprocess, sys, tempfile, time, urllib.parse
+import argparse, http.client, json, math, os, platform, re, shlex, shutil, ssl, subprocess, sys, tempfile, time, urllib.parse
 
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 
 
 LOG_FILE = None
@@ -37,12 +37,26 @@ def log(msg):
 
 
 class Server:
-    def __init__(self, url, token):
+    """The Leanarr server. https:// is checked against the system's trusted certificates. Plain http:// sends the
+    worker key and the videos readable by anyone on the network, so it needs allow_http (--allow-http) unless the
+    server is this machine."""
+
+    def __init__(self, url, token, allow_http=False):
         u = urllib.parse.urlparse(url)
-        self.host, self.port = u.hostname, u.port or 80
+        if u.scheme not in ("http", "https") or not u.hostname:
+            raise ValueError(f"server must be an http:// or https:// address, not {url!r}")
+        loopback = u.hostname in ("localhost", "127.0.0.1", "::1")
+        if u.scheme == "http" and not (allow_http or loopback):
+            raise ValueError("refusing plain http:// (the worker key and videos would cross the network unencrypted): "
+                             "use the server's https:// address, or add --allow-http to accept that risk")
+        self.https = u.scheme == "https"
+        self.host, self.port = u.hostname, u.port or (443 if self.https else 80)
         self.token = token
+        self.ssl = ssl.create_default_context() if self.https else None
 
     def conn(self, timeout=60):
+        if self.https:
+            return http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self.ssl)
         return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
 
     def call(self, method, path, body=None, timeout=60):
@@ -441,8 +455,11 @@ def run_uhd(srv, job, args):
 
 def main():
     ap = argparse.ArgumentParser(description="Leanarr remote worker")
-    ap.add_argument("--server", required=True, help="e.g. http://your-leanarr-host:8282")
-    ap.add_argument("--token", required=True)
+    ap.add_argument("--server", required=True, help="e.g. https://leanarr.example.lan (behind an https reverse proxy)")
+    ap.add_argument("--token", help="worker key; better: environment variable LEANARR_WORKER_TOKEN "
+                                    "(a command line can be read by other programs on the PC)")
+    ap.add_argument("--allow-http", action="store_true",
+                    help="accept a plain http:// server (key and videos travel unencrypted)")
     ap.add_argument("--kind", choices=["nvenc", "x265", "uhd"], default="nvenc",
                     help="uhd = 4K worker: x265 + VMAF quality checks (needs ffmpeg with libx265 + libvmaf)")
     ap.add_argument("--name", default=platform.node() or "worker")
@@ -456,7 +473,13 @@ def main():
     global LOG_FILE
     LOG_FILE = args.log_file
     os.makedirs(args.work_dir, exist_ok=True)
-    srv = Server(args.server, args.token)
+    token = os.environ.get("LEANARR_WORKER_TOKEN") or args.token
+    if not token:
+        sys.exit("no worker key: set LEANARR_WORKER_TOKEN (or --token)")
+    try:
+        srv = Server(args.server, token, allow_http=args.allow_http)
+    except ValueError as e:
+        sys.exit(str(e))
     log(f"Leanarr worker {VERSION} '{args.name}' ({args.kind}) -> {args.server}, work dir {args.work_dir}")
     if args.kind == "nvenc":
         enc = subprocess.run([args.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout

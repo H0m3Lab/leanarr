@@ -98,6 +98,8 @@ Status page: `http://<host>:8282` (also `/report.json`).
 | `LEANARR_DB`, `LEANARR_WORK_DIR`, `LEANARR_PORT` | `/config/leanarr.db`, `/work`, `8282` | storage / port |
 | `LEANARR_UI_PASSWORD` | | optional, for older setups: a browser password (any user name) instead of the built-in login. Leave empty to use the built-in login |
 | `LEANARR_ALLOWED_HOSTS` | | extra host names the first-run "create admin login" page may be opened under (IP addresses and `localhost` always work) |
+| `LEANARR_WORKER_URL` | | the `https://` address workers use (an HTTPS reverse proxy in front of Leanarr); without it the worker setup page offers plain http (`-AllowHttp`) and warns |
+| `LEANARR_TRUSTED_PROXIES` | | IP addresses of your reverse proxies (comma-separated); only their `X-Forwarded-Proto` is believed. Required behind an HTTPS proxy |
 | `LEANARR_WORKER_SOURCE` | `https://raw.githubusercontent.com/H0m3Lab/leanarr` | where Windows workers install and update from (HTTPS only), at the tag `v<this server's version>`; change only for a fork |
 
 **Seeding rules** (used only when releasing seeds) live in `seed_rules.json` next to the database

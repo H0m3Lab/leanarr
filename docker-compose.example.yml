@@ -22,6 +22,9 @@ services:
       QBIT_USER: admin
       SONARR_URL: http://sonarr:8989
       RADARR_URL: http://radarr:7878
+      # behind an HTTPS reverse proxy (recommended for remote workers):
+      # LEANARR_WORKER_URL: https://leanarr.example.lan   # workers use this; their key + videos stay encrypted
+      # LEANARR_TRUSTED_PROXIES: 192.0.2.10              # the proxy's IP address (its X-Forwarded-Proto is believed)
     volumes:
       - /path/to/appdata/leanarr:/config   # database + seed_rules.json (back this up)
       - /path/to/fast-scratch/leanarr:/work # encode scratch space (SSD recommended, no backup needed)

@@ -27,7 +27,7 @@ import subprocess, threading, time
 import urllib.error, urllib.parse, urllib.request, http.cookiejar, http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 
 
 def env(name, default):
@@ -50,6 +50,11 @@ CONFIG = {
     "allowed_hosts": [h.strip().lower() for h in env("LEANARR_ALLOWED_HOSTS", "").split(",") if h.strip()],
     # Windows workers install and update only from here (HTTPS), at the tag of this server's VERSION
     "worker_source": env("LEANARR_WORKER_SOURCE", "https://raw.githubusercontent.com/H0m3Lab/leanarr").rstrip("/"),
+    # the https:// address workers use (an https reverse proxy in front of this server); without it the worker setup
+    # page offers plain http, which sends the worker key and the videos across the network unencrypted
+    "worker_url": env("LEANARR_WORKER_URL", "").rstrip("/"),
+    # reverse proxies (exact IP addresses) whose X-Forwarded-Proto is believed; anyone else's is ignored
+    "trusted_proxies": {p.strip() for p in env("LEANARR_TRUSTED_PROXIES", "").split(",") if p.strip()},
     "qbit_url": env("QBIT_URL", "http://qbittorrent:8080").rstrip("/"),
     "qbit_user": env("QBIT_USER", ""),
     "qbit_password": env("QBIT_PASSWORD", ""),
@@ -815,6 +820,28 @@ def precheck(row):
     return None
 
 
+def publish(part, final, overwrite):
+    """Move the finished .part to its library name. overwrite=True replaces the original (same name). Otherwise
+    (e.g. .mp4 -> .mkv) a file that took that name in the meantime (a Sonarr upgrade, a new download) is never
+    overwritten: a hard link fails if the name exists, atomically. Returns an error text, or None."""
+    if overwrite:
+        os.replace(part, final)
+        return None
+    try:
+        os.link(part, final)
+    except FileExistsError:
+        os.remove(part)
+        return f"failed: {os.path.basename(final)} appeared during the copy (left untouched)"
+    except OSError:   # file system without hard links: check as late as possible
+        if os.path.lexists(final):
+            os.remove(part)
+            return f"failed: {os.path.basename(final)} appeared during the copy (left untouched)"
+        os.rename(part, final)
+        return None
+    os.remove(part)
+    return None
+
+
 def finalize(row, tmp, t0, who):
     """Verify the encoded file, check protection again, replace the original safely."""
     src = row["path"]
@@ -866,7 +893,9 @@ def finalize(row, tmp, t0, who):
         if os.stat(src).st_mtime != row["mtime"]:
             os.remove(part)
             return "skip: original changed during the copy"
-        os.replace(part, final)
+        problem = publish(part, final, overwrite=(final == src))
+        if problem:
+            return problem
         if final != src:
             os.remove(src)
         new_size = os.path.getsize(final)
@@ -1602,7 +1631,8 @@ def settings_page(msg=""):
 
 def worker_setup_page(host):
     """Step-by-step page to open on the GPU PC: one command to copy into an admin terminal."""
-    server = f"http://{host}"
+    plain_http = not CONFIG["worker_url"].startswith("https://")
+    server = f"http://{host}" if plain_http else CONFIG["worker_url"]
     if not CONFIG["worker_token"]:
         return page("Add a GPU worker", "<h1>Add a GPU worker</h1><div class='warn'>Remote workers are off: "
                     "set LEANARR_WORKER_TOKEN on the server first.</div>")
@@ -1617,11 +1647,16 @@ def worker_setup_page(host):
     cmd = ("[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; "
            f"$s = Invoke-RestMethod {src}/v{VERSION}/Setup-LeanarrWorker.ps1; "
            f"& ([scriptblock]::Create($s)) -Server '{server}' -Token '{token}'"
-           + ("" if src == "https://raw.githubusercontent.com/H0m3Lab/leanarr" else f" -Source '{src}'"))
+           + ("" if src == "https://raw.githubusercontent.com/H0m3Lab/leanarr" else f" -Source '{src}'")
+           + (" -AllowHttp" if plain_http else ""))
     cmd_uhd = cmd + " -Kind uhd"
     token_note = "" if behind_login else (
         "<div class='warn'>The worker key is not shown because this page has no login. "
         "Replace PASTE-LEANARR_WORKER_TOKEN-HERE with LEANARR_WORKER_TOKEN from the server's .env file.</div>")
+    if plain_http:
+        token_note += ("<div class='warn'>Workers would use plain http: the worker key and the videos cross the network "
+                       "unencrypted (the command says -AllowHttp). Put an https reverse proxy in front of this server "
+                       "and set LEANARR_WORKER_URL to its https:// address.</div>")
     esc = html.escape
     body = f"""<h1>Add a GPU worker</h1>{token_note}
 <p>Do this <b>on the PC with the NVIDIA graphics card</b>. It takes about 5 minutes and needs the internet once
@@ -1879,9 +1914,16 @@ class Web(BaseHTTPRequestHandler):
             return ""
         return jar[COOKIE].value if COOKIE in jar else ""
 
+    def scheme(self):
+        """https only when a trusted reverse proxy (LEANARR_TRUSTED_PROXIES) says so; this server itself speaks http."""
+        if self.client_address[0] in CONFIG["trusted_proxies"] and \
+                self.headers.get("X-Forwarded-Proto", "").lower() == "https":
+            return "https"
+        return "http"
+
     def session_cookie(self, value, max_age):
-        # Secure when the page came through an https reverse proxy (the browser then never sends it over http)
-        secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+        # Secure when the page came through a trusted https reverse proxy (the browser then never sends it over http)
+        secure = "; Secure" if self.scheme() == "https" else ""
         return f"{COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
 
     def read_form(self):
@@ -1988,7 +2030,8 @@ class Web(BaseHTTPRequestHandler):
     def same_origin(self):
         """Refuse form posts that come from another site."""
         src = self.headers.get("Origin") or self.headers.get("Referer") or ""
-        return bool(src) and urllib.parse.urlsplit(src).netloc == self.headers.get("Host", "")
+        u = urllib.parse.urlsplit(src)
+        return bool(src) and u.netloc == self.headers.get("Host", "") and u.scheme == self.scheme()
 
     def read_json(self):
         n = int(self.headers.get("Content-Length") or 0)

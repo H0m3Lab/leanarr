@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.parse
 from http.server import ThreadingHTTPServer
 
@@ -103,8 +104,10 @@ class LoginTest(unittest.TestCase):
         self.assertTrue(stored.startswith("pbkdf2_sha256$600000$"))
 
     def test_session_cookie_and_flags(self):
-        st, _, ck, _ = self.req("POST", "/setup", {"user": "admin", "pw": PW, "pw2": PW},
-                                headers={"X-Forwarded-Proto": "https"})
+        # through a trusted https reverse proxy (X-Forwarded-Proto from anyone else is ignored since 0.8.2)
+        with mock.patch.dict(L.CONFIG, {"trusted_proxies": {"127.0.0.1"}}):
+            st, _, ck, _ = self.req("POST", "/setup", {"user": "admin", "pw": PW, "pw2": PW},
+                                    headers={"X-Forwarded-Proto": "https", "Origin": f"https://127.0.0.1:{self.port}"})
         for flag in ("HttpOnly", "SameSite=Strict", "Secure", "Path=/"):
             self.assertIn(flag, ck)
         s = self.session_from(ck)

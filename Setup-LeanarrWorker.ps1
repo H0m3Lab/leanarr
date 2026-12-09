@@ -27,17 +27,28 @@
 #>
 param(
     [Parameter(Mandatory)] [string]$Token,
-    [Parameter(Mandatory)] [string]$Server,   # e.g. http://your-leanarr-host:8282 (the /worker-setup page fills it in)
+    [Parameter(Mandatory)] [string]$Server,   # e.g. https://leanarr.example.lan (the /worker-setup page fills it in)
     [ValidateSet('nvenc', 'x265', 'uhd')] [string]$Kind = 'nvenc',   # uhd = 4K worker (x265 + VMAF, no GPU needed)
     [string]$Dir     = 'C:\LeanarrWorker',
-    [string]$Source  = 'https://raw.githubusercontent.com/H0m3Lab/leanarr'   # where the worker program comes from
+    [string]$Source  = 'https://raw.githubusercontent.com/H0m3Lab/leanarr',  # where the worker program comes from
+    [switch]$AllowHttp   # accept a plain http:// server: the worker key and the videos then cross the network unencrypted
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$InstallerVersion = '0.8.1'   # = VERSION in leanarr.py / leanarr_worker.py (the server serves the installer of its own tag)
+$InstallerVersion = '0.8.2'   # = VERSION in leanarr.py / leanarr_worker.py (the server serves the installer of its own tag)
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $Server = $Server.TrimEnd('/'); $Source = $Source.TrimEnd('/')
 if ($Source -notmatch '^https://') { throw '-Source must be an https:// address.' }
+if ($Server -notmatch '^https?://') { throw '-Server must be an http:// or https:// address.' }
+$httpArg = @()
+if ($Server -match '^http://') {
+    if (-not $AllowHttp) {
+        throw ('-Server is plain http://: the worker key and the videos would cross the network unencrypted. ' +
+               "Use the server's https:// address (behind a reverse proxy), or add -AllowHttp to accept that risk.")
+    }
+    Write-Warning 'Plain http:// server: the worker key and the videos cross the network unencrypted (-AllowHttp).'
+    $httpArg = @('--allow-http')
+}
 foreach ($v in @($Server, $Source, $Token, $Dir)) {
     if ($v -match "['`"``$]") { throw "Quotes, backticks and `$ are not allowed in -Server, -Source, -Token or -Dir." }
 }
@@ -206,7 +217,9 @@ if (-not (Select-String -Path "$Dir\leanarr_worker.py" -SimpleMatch "VERSION = `
 Write-Host "Worker $ver downloaded from $Source"
 if ($Kind -eq 'uhd') {
     # the same check the worker runs at every start: an x265 encode + a VMAF measurement with the 4K model
-    & $python "$Dir\leanarr_worker.py" --server $Server --token $Token --kind uhd --ffmpeg $ffmpeg --work-dir $Work --selftest
+    $env:LEANARR_WORKER_TOKEN = $Token   # never on a command line (other programs can read those)
+    & $python "$Dir\leanarr_worker.py" --server $Server @httpArg --kind uhd --ffmpeg $ffmpeg --work-dir $Work --selftest
+    Remove-Item Env:LEANARR_WORKER_TOKEN
     if ($LASTEXITCODE -ne 0) { throw '4K self-test failed (see the message above).' }
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
     Write-Host ("CPU: {0} ({1} cores / {2} threads)" -f $cpu.Name.Trim(), $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors)
@@ -239,7 +252,9 @@ try {
         else { Remove-Item "$py.new" -Force }
     }
 } catch { }
-& '__PYTHON__' $py --server '__SERVER__' --token '__TOKEN__' --kind '__KIND__' --name '__NAME__' `
+# the key goes to the worker in its environment, never on its command line (other programs can read those)
+$env:LEANARR_WORKER_TOKEN = '__TOKEN__'
+& '__PYTHON__' $py --server '__SERVER__' __HTTPARG__--kind '__KIND__' --name '__NAME__' `
     --ffmpeg '__FFMPEG__' --work-dir '__WORK__' --log-file '__LOG__'
 '@
 foreach ($kv in @{ '__DIR__' = $Dir; '__SERVER__' = $Server; '__SOURCE__' = $Source; '__PYTHON__' = $python;
@@ -247,6 +262,7 @@ foreach ($kv in @{ '__DIR__' = $Dir; '__SERVER__' = $Server; '__SOURCE__' = $Sou
                    '__WORK__' = $Work; '__LOG__' = $LogFile }.GetEnumerator()) {
     $runner = $runner.Replace($kv.Key, $kv.Value.Replace("'", "''"))
 }
+$runner = $runner.Replace('__HTTPARG__', $(if ($httpArg) { '--allow-http ' } else { '' }))
 Set-Content -Path "$Dir\run$sfx.ps1" -Value $runner -Encoding UTF8
 
 # again, now that every file is in place (see Set-WorkerRights above); then check LOCAL SERVICE can really read them

@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-09
+
+### Security
+Found by Codebrief's weekly AI audit (Codex); each one was proven by a test that failed before the fix.
+- **Workers can use HTTPS:** the worker sent its key and the videos over plain HTTP (and an `https://` address silently
+  became `http://` on port 80). It now speaks HTTPS with certificate checks and refuses plain `http://` unless started
+  with `--allow-http` (the installer: `-AllowHttp`). Put an HTTPS reverse proxy in front of Leanarr and set the new
+  `LEANARR_WORKER_URL`; the worker setup page then gives an HTTPS command (without it, the command says `-AllowHttp`
+  and the page warns). **Upgrade:** workers that point at an `http://` address stop after updating to 0.8.2; run the
+  `/worker-setup` command again on each worker PC.
+- A shrunk file that gets a new name (e.g. `.mp4` -> `.mkv`) could overwrite a file that took that name during the
+  minutes-long copy (a Sonarr upgrade or new download, possibly seeding). It is now placed with a hard link that fails
+  when the name exists (on file systems without hard links: checked again right before the rename); the original then
+  stays and the job fails with a clear reason.
+- The worker key was on the worker's command line (readable by other programs on the PC). The runner now passes it in
+  the environment (`LEANARR_WORKER_TOKEN`); `--token` still works.
+- `X-Forwarded-Proto` was believed from anyone (it decides the cookie's `Secure` flag), and the form origin check
+  ignored the scheme. Both now use the new `LEANARR_TRUSTED_PROXIES` (exact proxy IP addresses): **behind an HTTPS
+  reverse proxy, list it there**, or saving forms through the proxy is refused.
+
 ## [0.8.1] - 2026-12-08
 
 ### Added
