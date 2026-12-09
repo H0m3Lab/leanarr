@@ -9,7 +9,7 @@ The worker never touches the library. It:
 The server then verifies it and, only if everything checks out, swaps it into the library
 (all seeding/torrent protection stays on the server).
 
-    python leanarr_worker.py --server http://YOUR-LEANARR-HOST:8282 --token TOKEN --kind nvenc
+    LEANARR_WORKER_TOKEN=TOKEN python leanarr_worker.py --server https://YOUR-LEANARR-HOST --kind nvenc
 Options: --name (default: computer name), --work-dir, --ffmpeg/--ffprobe (paths),
          --once (one job, then exit), --poll (seconds between empty polls, default 300).
 Only the Python standard library + ffmpeg are needed (Windows: an ffmpeg build with NVENC,

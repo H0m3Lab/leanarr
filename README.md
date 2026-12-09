@@ -142,7 +142,9 @@ low-rights account LOCAL SERVICE, not as an administrator. The installer and the
 release matching the server's version (HTTPS); the Leanarr server only tells a worker which version to fetch, so
 someone on the network cannot feed a worker code. To upgrade an older worker (SYSTEM task, updates from the
 server), run the installer command again. Any other OS:
-`python3 leanarr_worker.py --server http://<leanarr-host>:8282 --token <token> --kind nvenc|x265`.
+`LEANARR_WORKER_TOKEN=<token> python3 leanarr_worker.py --server https://<leanarr-host> --kind nvenc|x265`
+(the token in the environment, not as `--token`: command-line arguments are visible to every user in `ps`;
+a plain `http://` server address also needs `--allow-http`).
 
 ## Install
 
