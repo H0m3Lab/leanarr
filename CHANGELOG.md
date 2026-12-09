@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-09
+
+### Fixed
+- 0.9.2 left the Windows installer's `$InstallerVersion` at 0.9.1, so the installer served by a 0.9.2 server did
+  not match it. 0.9.3 has the same changes as 0.9.2 with all three version constants equal; use 0.9.3, not 0.9.2.
+
 ## [0.9.2] - 2026-12-09
 
 ### Security
