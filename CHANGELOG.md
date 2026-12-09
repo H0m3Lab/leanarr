@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-09
+
+### Added
+- **Bitrate floor for 1080p/720p** (`LEANARR_MIN_SHARE`, default `0.33`, 0 = off; also on `/settings`), the same rule
+  4K has had since 0.7.1: the new video never keeps less than a third of the original's video bitrate. Both video
+  streams are measured from their packets. A result under the floor is not used: the file goes back in the queue and
+  is encoded again with a lower CQ/CRF (up to 4 steps per try, sized from how far it fell short, never below 10). When
+  even that can't reach the floor, or the result is then too big to save `LEANARR_MIN_SAVING`, the original stays.
+  New column `q_drop` (additive). Workers need no update: the server sends the lower CQ/CRF in the job.
+
 ## [0.8.2] - 2026-12-09
 
 ### Security

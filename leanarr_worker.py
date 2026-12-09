@@ -17,7 +17,7 @@ e.g. the gyan.dev "full" build).
 """
 import argparse, http.client, json, math, os, platform, re, shlex, shutil, ssl, subprocess, sys, tempfile, time, urllib.parse
 
-VERSION = "0.8.2"
+VERSION = "0.9.0"
 
 
 LOG_FILE = None

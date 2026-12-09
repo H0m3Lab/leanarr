@@ -19,7 +19,9 @@ still needs breaks the torrent (and can earn you a hit & run on private trackers
 5. **Encodes** with ffmpeg/libx265 (default CRF 22, preset slow) at the lowest CPU priority, only inside a time
    window. Audio, subtitles, chapters and attachments are copied as they are; MP4 text subtitles become SRT.
 6. **Verifies** before replacing: HEVC video, same length (±1 s), same number of audio and subtitle tracks, and
-   at least `LEANARR_MIN_SAVING` smaller. Anything else and the original stays.
+   at least `LEANARR_MIN_SAVING` smaller. Anything else and the original stays. The new video must also keep at least
+   `LEANARR_MIN_SHARE` (a third) of the original's video bitrate; a result under it is thrown away and the file is
+   encoded again at a higher quality (lower CQ/CRF, down to 10). If that can't reach the floor, the original stays.
 7. **Replaces safely:** the new file is copied next to the original as a hidden `.part`, then renamed over it
    (MP4/AVI become `.mkv`). Sonarr/Radarr get a rescan for that show/movie.
 8. **Report mode (default)** changes nothing and shows what it *would* shrink and the estimated saving.
@@ -78,6 +80,7 @@ Status page: `http://<host>:8282` (also `/report.json`).
 | `LEANARR_WINDOW` | `01:00-09:00` | when shrinking may run (`always` = any time) |
 | `LEANARR_CRF` / `LEANARR_PRESET` | `22` / `slow` | x265 quality / speed |
 | `LEANARR_MIN_SAVING` | `0.10` | keep the result only if at least 10% smaller |
+| `LEANARR_MIN_SHARE` | `0.33` | 1080p/720p: the new video never goes below this share of the original's video bitrate; under it the file is encoded again at higher quality (0 = off) |
 | `LEANARR_MIN_SIZE_MB` | `200` | ignore smaller files |
 | `LEANARR_RELEASE_SEEDS` | `false` | remove torrents that met their seeding rule (files kept) |
 | `LEANARR_DOLBY_MODE` | `off` | Dolby track for DTS-only MKVs: `off`, `report` (count only) or `add` |

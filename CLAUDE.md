@@ -25,7 +25,9 @@ One Python process (`leanarr.py`), standard library only:
   Remote workers (`leanarr_worker.py`, NVENC or x265) claim jobs over HTTP (`claim()`), upload the
   result, and Leanarr still runs every safety step itself.
 - **Verify and replace:** `verify()` checks codec, duration (±1 s), audio/subtitle track counts, and
-  minimum saving; `finalize()` copies to a hidden `.part` next to the original, renames over it, and
+  minimum saving; `floor_check()` (1080p/720p) requeues a result under `min_share` of the original's video bitrate
+  with a lower CQ/CRF (`q_drop` column, applied by `file_q()`), or keeps the original when there's no room left;
+  `finalize()` copies to a hidden `.part` next to the original, renames over it, and
   asks Sonarr/Radarr to rescan (`arr_rescan()`).
 - **Audio step (optional):** `audio_plan()` / `audio_decide()` decide per MKV (from the `atracks` column) whether
   to add a Dolby track made from DTS and drop commentary / other-language tracks (`audio_status` column, separate

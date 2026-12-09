@@ -27,7 +27,7 @@ import subprocess, threading, time
 import urllib.error, urllib.parse, urllib.request, http.cookiejar, http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.8.2"
+VERSION = "0.9.0"
 
 
 def env(name, default):
@@ -88,6 +88,10 @@ SETTINGS = {
                     "text", "NVENC extra ffmpeg options", "Defaults suit RTX 20/30/40 cards."),
     "min_saving": (env("LEANARR_MIN_SAVING", "0.10"), "float:0:0.9", "Minimum saving",
                    "Keep a result only if at least this much smaller (0.10 = 10%)."),
+    "min_share": (env("LEANARR_MIN_SHARE", "0.33"), "float:0:0.9", "Bitrate floor (share of the original)",
+                  "1080p/720p: the new picture never goes below this share of the original's video bitrate (0.33 = a "
+                  "third; 0 = off). A result under it is thrown away and the file is encoded again at a higher quality "
+                  "(lower CQ/CRF); if even that can't reach the floor, the original stays."),
     "min_size_mb": (env("LEANARR_MIN_SIZE_MB", "200"), "int:0:100000", "Ignore files smaller than (MB)", ""),
     "skip_codecs": ("hevc,av1,vp9", "text", "Never re-encode these codecs", "Comma-separated ffprobe codec names."),
     "skip_hdr": ("true", "bool", "Skip HDR10 / HLG / Dolby Vision", "Re-encoding can lose HDR/DV metadata."),
@@ -158,6 +162,9 @@ UHD_WIDTH = 3000
 UHD_LEASE = 3 * 24 * 3600   # 4K worker jobs; every progress report extends it
 UHD_MIN_WORKER = (0, 7, 1)  # first worker version that knows the bitrate floor
 UHD_FLOOR_CRF = 4           # lowest CRF the bitrate floor may push a 4K encode to
+FLOOR_MIN_Q = 10            # 1080p/720p: lowest CQ/CRF the bitrate floor may push an encode to
+FLOOR_MAX_STEP = 4          # 1080p/720p: at most this many CQ/CRF steps lower per retry
+FLOOR_STEP_GAIN = 1.12      # rough bitrate gain per CQ/CRF step lower (used to size the retry step)
 
 
 def version_tuple(v):
@@ -239,7 +246,8 @@ def init_db():
         cols = {r[1] for r in c.execute("pragma table_info(files)")}
         for col, typ in (("worker", "text"), ("lease_until", "real"), ("layout_ok", "integer"),
                          ("acodecs", "text"), ("audio_status", "text"), ("audio_reason", "text"),
-                         ("atracks", "text"), ("dv_profile", "integer"), ("uhd", "integer")):
+                         ("atracks", "text"), ("dv_profile", "integer"), ("uhd", "integer"),
+                         ("q_drop", "integer")):
             if col not in cols:
                 c.execute(f"alter table files add column {col} {typ}")
 
@@ -647,7 +655,7 @@ def scan():
                         if uhd and own.get(p) == st.st_size:
                             status, reason, est, uhd = "skip", "4K: already re-encoded by Leanarr", 0, 0
                         a_st, a_reason = audio_decide(p, f["atracks"])
-                        cols = {**f, "status": status, "reason": reason, "est_saving": est, "uhd": uhd,
+                        cols = {**f, "status": status, "reason": reason, "est_saving": est, "uhd": uhd, "q_drop": 0,
                                 "audio_status": a_st, "audio_reason": a_reason}
                     except Exception as e:
                         cols = {"status": "skip", "reason": f"probe failed: {e}"}
@@ -759,7 +767,7 @@ def x265_cmd(src, dst, row, info):
     ten = "10" in (row["pix_fmt"] or "")
     return (["nice", "-n", CONFIG["nice"], "ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-i", src]
             + stream_args(info, ten)
-            + ["-c:v:0", "libx265", "-preset", S("x265_preset"), "-crf", str(S("x265_crf")),
+            + ["-c:v:0", "libx265", "-preset", S("x265_preset"), "-crf", str(file_q("x265_crf", row)),
                "-x265-params", "log-level=error", "-pix_fmt", "yuv420p10le" if ten else "yuv420p"]
             + safe_extra(S("x265_extra")) + ["-max_muxing_queue_size", "4096", dst])
 
@@ -799,6 +807,44 @@ def arr_rescan(path):
                     return
         except Exception as e:
             log(f"  {kind} rescan failed: {e}")
+
+
+# ------------------------------------------------------------------ bitrate floor (1080p/720p)
+def file_q(key, row):
+    """The CQ/CRF setting for this file: the setting, minus the steps the bitrate floor added (never below FLOOR_MIN_Q)."""
+    base = int(S(key))
+    if float(S("min_share")) <= 0:   # floor turned off: earlier retries don't change the quality either
+        return base
+    return max(min(base, FLOOR_MIN_Q), base - int(row["q_drop"] or 0))
+
+
+def video_bytes(path):
+    """Exact size of the main video stream, summed from its packets."""
+    p = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=size", "-of", "csv=p=0", path],
+            timeout=1800)
+    return sum(int(x) for x in p.stdout.split() if x.strip().isdigit())
+
+
+def floor_check(row, out_path):
+    """None if the encoded video keeps at least min_share of the original's video bitrate. Else (steps, text):
+    how many CQ/CRF steps lower the next try should be (0 = can't go lower: keep the original), and why.
+    Both video streams are measured from their packets (exact, independent of audio/subtitles/container)."""
+    share = float(S("min_share"))
+    if share <= 0:
+        return None
+    new_video = video_bytes(out_path)
+    if new_video <= 0:
+        return 0, "could not measure the new video"
+    orig_video = video_bytes(row["path"])
+    if orig_video <= 0 or new_video >= share * orig_video:
+        return None
+    got = new_video / orig_video
+    want = math.ceil(math.log(share / got) / math.log(FLOOR_STEP_GAIN))
+    drop = int(row["q_drop"] or 0)
+    base = max(int(S("nvenc_cq")), int(S("x265_crf")))   # file_q() clamps each encoder at FLOOR_MIN_Q
+    room = max(0, base - drop - FLOOR_MIN_Q)
+    steps = min(max(1, want), FLOOR_MAX_STEP, room)
+    return steps, f"video {got:.0%} of the original's bitrate, floor {share:.0%}"
 
 
 # ------------------------------------------------------------------ job steps (used by local + remote workers)
@@ -849,6 +895,19 @@ def finalize(row, tmp, t0, who):
         problem = verify(row, tmp)
         if problem:
             return problem if problem.startswith("too-small-gain") else f"failed: verify: {problem}"
+        floor = None if row["uhd"] else floor_check(row, tmp)
+        if floor:
+            steps, why = floor
+            if not steps:
+                return f"kept: {why} even at the highest quality allowed (original stays)"
+            os.remove(tmp)   # before the requeue: the next attempt may upload to the same name
+            with db() as c:   # only if this worker still holds the job (a lease that ran out may have been re-claimed)
+                n = c.execute("update files set status='candidate', q_drop=coalesce(q_drop,0)+?, worker=null, "
+                              "lease_until=null where path=? and status='working' and coalesce(worker,'')=?",
+                              (steps, src, who)).rowcount
+            if not n:
+                return "retry: result not used (the job was handed to another worker meanwhile)"
+            return f"retry: {why}; queued again {steps} steps higher quality"
         try:
             if os.path.normpath(src) in torrent_files():
                 return "protected: became used by a torrent during the encode"
@@ -915,6 +974,9 @@ def finalize(row, tmp, t0, who):
 def record_result(row, result, who):
     if result == "done":
         return
+    if result.startswith("retry: "):   # bitrate floor: finalize() already put the file back in the queue
+        log(f"BELOW FLOOR [{who}]: {row['path']}: {result[7:]}")
+        return
     status = ("protected" if result.startswith("protected") else "too-small-gain" if result.startswith("too-small-gain")
               else "kept" if result.startswith("kept") else "skip" if result.startswith("skip") else "failed")
     with db() as c:
@@ -967,7 +1029,7 @@ def local_worker(once=False):
             else:
                 os.makedirs(CONFIG["work_dir"], exist_ok=True)
                 tmp = os.path.join(CONFIG["work_dir"], f"local-{row['id']}.mkv")
-                log(f"ENCODE [local x265 crf {S('x265_crf')} {S('x265_preset')}] {row['path']} ({gb(row['size'])})")
+                log(f"ENCODE [local x265 crf {file_q('x265_crf', row)} {S('x265_preset')}] {row['path']} ({gb(row['size'])})")
                 t0 = time.time()
                 p = subprocess.run(x265_cmd(row["path"], tmp, row, ffprobe(row["path"])), capture_output=True, text=True)
                 result = (f"failed: ffmpeg: {p.stderr.strip()[-300:]}" if p.returncode != 0 else finalize(row, tmp, t0, "local"))
@@ -1516,9 +1578,10 @@ def claim(worker_name, kind, version=""):
             subs = [s.get("codec_name") for s in info["streams"] if s.get("codec_type") == "subtitle"]
             job = {"id": row["id"], "name": os.path.basename(row["path"]), "size": row["size"],
                    "duration": row["duration"], "pix_fmt": row["pix_fmt"], "subtitle_codecs": subs, "kind": kind,
-                   "nvenc": {"cq": S("nvenc_cq"), "preset": S("nvenc_preset"), "extra": checked_extra("nvenc_extra")},
-                   "x265": {"crf": S("x265_crf"), "preset": S("x265_preset"), "extra": checked_extra("x265_extra")}}
-            log(f"CLAIMED by {worker_name} ({kind}): {row['path']} ({gb(row['size'])})")
+                   "nvenc": {"cq": file_q("nvenc_cq", row), "preset": S("nvenc_preset"), "extra": checked_extra("nvenc_extra")},
+                   "x265": {"crf": file_q("x265_crf", row), "preset": S("x265_preset"), "extra": checked_extra("x265_extra")}}
+            again = f", again {row['q_drop']} steps higher quality (bitrate floor)" if row["q_drop"] else ""
+            log(f"CLAIMED by {worker_name} ({kind}): {row['path']} ({gb(row['size'])}){again}")
             return job, None
     return None, "nothing eligible right now"
 

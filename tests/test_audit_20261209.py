@@ -29,7 +29,7 @@ class NoClobberPublish(unittest.TestCase):
         for p, data in ((src, b"original"), (tmp, b"encoded")):
             with open(p, "wb") as f:
                 f.write(data)
-        row = {"path": src, "mtime": os.stat(src).st_mtime, "size": 8, "vcodec": "h264"}
+        row = {"path": src, "mtime": os.stat(src).st_mtime, "size": 8, "vcodec": "h264", "uhd": 0, "q_drop": 0}
         real_copy = L.shutil.copyfile
 
         def copy_while_upgrade_lands(a, b):
@@ -37,7 +37,7 @@ class NoClobberPublish(unittest.TestCase):
             with open(final, "wb") as f:   # a new download takes the name while the copy runs
                 f.write(b"NEW DOWNLOAD")
 
-        with mock.patch.object(L, "verify", return_value=None), \
+        with mock.patch.object(L, "verify", return_value=None), mock.patch.object(L, "floor_check", return_value=None), \
                 mock.patch.object(L, "torrent_files", return_value=set()), \
                 mock.patch.object(L, "audio_work_enabled", return_value=False), \
                 mock.patch.object(L.shutil, "copyfile", side_effect=copy_while_upgrade_lands), \
