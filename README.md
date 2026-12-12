@@ -94,6 +94,7 @@ Status page: `http://<host>:8282` (also `/report.json`).
 | `LEANARR_UHD_CRF_START` / `LEANARR_UHD_CRF_MIN` / `LEANARR_UHD_PRESET` | `20` / `14` / `slow` | 4K x265 CRF search range and preset |
 | `LEANARR_UHD_X265_PARAMS` | `aq-mode=3:no-sao=1` | extra x265 params for 4K |
 | `LEANARR_UHD_MIN_SAVING` / `LEANARR_UHD_WINDOW` | `0.25` / `always` | 4K minimum saving / when a 4K encode may start |
+| `LEANARR_IGNORE_GROUPS` | | release groups whose files are never changed (no shrink, 4K or audio step), e.g. `GroupA,GroupB`; matches names ending in `-GroupA` |
 | `LEANARR_LIBRARY_ORDER` | | finish these libraries first, in order, e.g. `/media/movies,/media/tv`; empty = biggest saving first |
 | `LEANARR_UHD_LOCAL` | `true` | 4K encodes on this server too; `false` = only on 4K worker PCs |
 | `QBIT_URL`, `QBIT_USER`, `QBIT_PASSWORD` | | qBittorrent WebUI (4.x and 5.x) |

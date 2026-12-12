@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-12
+
+### Added
+- "Ignore these release groups" setting (`LEANARR_IGNORE_GROUPS`, also on `/settings`): a file whose name ends in one
+  of these groups is never changed, neither the picture (1080p/720p and 4K) nor the audio tracks. It applies at once
+  to files already in the queue, and a job that is running when a group is added does not replace its file.
+
 ## [0.9.3] - 2026-12-09
 
 ### Fixed

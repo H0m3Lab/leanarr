@@ -47,7 +47,7 @@ def run_child(cmd, **kw):
 def popen_child(cmd, **kw):
     return subprocess.Popen(cmd, env=child_env(), **kw)
 
-VERSION = "0.9.3"
+VERSION = "0.9.4"
 
 
 def env(name, default):
@@ -114,6 +114,10 @@ SETTINGS = {
                   "(lower CQ/CRF); if even that can't reach the floor, the original stays."),
     "min_size_mb": (env("LEANARR_MIN_SIZE_MB", "200"), "int:0:100000", "Ignore files smaller than (MB)", ""),
     "skip_codecs": ("hevc,av1,vp9", "text", "Never re-encode these codecs", "Comma-separated ffprobe codec names."),
+    "ignore_groups": (env("LEANARR_IGNORE_GROUPS", ""), "text", "Ignore these release groups",
+                      "Comma-separated, e.g. GroupA,GroupB. A file whose name ends in -GroupA is never changed: no "
+                      "shrink, no 4K encode, no audio step. Only the end of the file name counts. Capitals and a "
+                      "trailing sign (GroupA+) make no difference."),
     "skip_hdr": ("true", "bool", "Skip HDR10 / HLG / Dolby Vision", "Re-encoding can lose HDR/DV metadata."),
     "qbit_protection": ("true", "bool", "Protect files used by torrents (qBittorrent check)",
                         "STRONGLY recommended. Off = files that are still seeding can be replaced, which breaks "
@@ -400,9 +404,30 @@ def hdr_kind(v):
     return ""
 
 
-def decide(f, size):
+def group_list(text):
+    """The 'ignore release groups' setting as lowercase names, without signs around them (-GroupA+ -> groupa)."""
+    names = (re.sub(r"^[\W_]+|[\W_]+$", "", x).lower() for x in str(text).split(","))
+    return [x for x in names if x]
+
+
+def ignored_group(path):
+    """The ignored release group this file name ends in (Movie.2020.1080p-GroupA+.mkv -> groupa), or None.
+    Compared with the end of the name, not split at the last '-', because some group names contain a '-'."""
+    groups = group_list(S("ignore_groups"))
+    if not groups:
+        return None
+    stem = os.path.splitext(os.path.basename(path))[0].lower()
+    stem = re.sub(r"(\s*\[[^\]]*\])+$", "", stem)   # tags some sites add after the group: -GroupA[site]
+    stem = re.sub(r"[\W_]+$", "", stem)
+    return next((g for g in groups if stem.endswith("-" + g)), None)
+
+
+def decide(f, size, path):
     """(status, reason, est_saving, uhd) from stored facts + current settings (a settings change needs no re-probe).
     f: vcodec, hdr, duration, layout_ok, width, dv_profile (a probe_fields() dict or a files row)."""
+    group = ignored_group(path)
+    if group:
+        return "skip", f"release group {group} is ignored", 0, 0
     vcodec, hdr, duration = f["vcodec"], f["hdr"], f["duration"]
     layout_ok = 1 if f["layout_ok"] is None else f["layout_ok"]
     if not vcodec:
@@ -490,6 +515,9 @@ def audio_work_enabled():
 def audio_plan(path, tracks, allow_dolby):
     """What the audio step would change in one file: (plan, reason). plan is None when nothing changes.
     plan = {keep_a: audio indexes kept (in order), keep_s: subtitle indexes kept, dolby_src: audio index or None}"""
+    group = ignored_group(path)
+    if group:
+        return None, f"release group {group} is ignored"
     if not path.lower().endswith(".mkv"):
         return None, "not MKV"
     auds = [t for t in tracks if t["t"] == "a"]
@@ -554,7 +582,7 @@ def reclassify_all():
         for r in rows:
             if r["reason"] and r["reason"].startswith(("smaller than", "sample/extras", "probe failed")):
                 continue
-            st, reason, est, uhd = decide(r, r["size"])
+            st, reason, est, uhd = decide(r, r["size"], r["path"])
             c.execute("update files set status=?, reason=?, est_saving=?, uhd=? where path=?", (st, reason, est, uhd, r["path"]))
         audio_reclassify(c, c.execute("select path, atracks, audio_status from files where atracks is not null "
                                       "and audio_status in ('candidate','skip','done')").fetchall())
@@ -685,7 +713,7 @@ def scan():
                     try:
                         f = probe_fields(ffprobe(p))
                         probed += 1
-                        status, reason, est, uhd = decide(f, st.st_size)
+                        status, reason, est, uhd = decide(f, st.st_size, p)
                         if uhd and own.get(p) == st.st_size:
                             status, reason, est, uhd = "skip", "4K: already re-encoded by Leanarr", 0, 0
                         a_st, a_reason = audio_decide(p, f["atracks"])
@@ -718,7 +746,7 @@ def scan():
                                       ("used by a torrent" if qbit_ok else "qBittorrent unreachable", p))
                         elif row["status"] == "protected":
                             r = c.execute("select * from files where path=?", (p,)).fetchone()
-                            s2, reason2, est2, uhd2 = decide(r, r["size"])
+                            s2, reason2, est2, uhd2 = decide(r, r["size"], r["path"])
                             c.execute("update files set status=?, reason=?, est_saving=?, uhd=? where path=?",
                                       (s2, reason2, est2, uhd2, p))
                     arow = c.execute("select path, atracks, audio_status from files where path=?", (p,)).fetchone()
@@ -884,6 +912,9 @@ def floor_check(row, out_path):
 # ------------------------------------------------------------------ job steps (used by local + remote workers)
 def precheck(row):
     """None if the file may be encoded now, else the reason not to."""
+    group = ignored_group(row["path"])   # again here: a requeued job skips decide()
+    if group:
+        return f"skip: release group {group} is ignored"
     try:
         st = os.stat(row["path"])
     except OSError:
@@ -926,6 +957,9 @@ def finalize(row, tmp, t0, who):
     """Verify the encoded file, check protection again, replace the original safely."""
     src = row["path"]
     try:
+        group = ignored_group(src)   # the group was added to the list while this job ran
+        if group:
+            return f"skip: release group {group} is ignored"
         problem = verify(row, tmp)
         if problem:
             return problem if problem.startswith("too-small-gain") else f"failed: verify: {problem}"
@@ -986,6 +1020,10 @@ def finalize(row, tmp, t0, who):
         if os.stat(src).st_mtime != row["mtime"]:
             os.remove(part)
             return "skip: original changed during the copy"
+        group = ignored_group(src)
+        if group:
+            os.remove(part)
+            return f"skip: release group {group} is ignored"
         problem = publish(part, final, overwrite=(final == src))
         if problem:
             return problem
@@ -1169,6 +1207,9 @@ def tidy_file(row):
         st = os.stat(src)
         if st.st_mtime != row["mtime"] or st.st_size != row["size"]:
             return "skip: original changed meanwhile"
+        group = ignored_group(src)
+        if group:
+            return f"skip: release group {group} is ignored"
         shutil.copymode(src, part)
         os.replace(part, src)
         new = os.stat(src)
@@ -1819,6 +1860,12 @@ def save_settings(form):
                 bad = [x for x in parts if x not in libs]
                 if bad:
                     errors.append(f"{label}: not a library: {', '.join(bad)} (libraries: {', '.join(sorted(libs))})"); continue
+                v = ",".join(parts)
+            if key == "ignore_groups":
+                parts = [x.strip() for x in v.split(",") if x.strip()]
+                bad = [x for x in parts if not group_list(x) or re.search(r"[\s/\\]", x)]
+                if bad:
+                    errors.append(f"{label}: not a group name: {', '.join(bad)} (separate names with commas)"); continue
                 v = ",".join(parts)
             if key == "audio_languages":
                 v = ",".join(x.strip().lower() for x in v.split(",") if x.strip())

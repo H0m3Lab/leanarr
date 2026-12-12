@@ -37,7 +37,7 @@ def run_child(cmd, **kw):
 def popen_child(cmd, **kw):
     return subprocess.Popen(cmd, env=child_env(), **kw)
 
-VERSION = "0.9.3"
+VERSION = "0.9.4"
 
 
 LOG_FILE = None
