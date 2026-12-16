@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.svg" alt="Leanarr logo" width="120"></p>
+
 # Leanarr
 
 **Seed-aware library shrinker for Plex / Sonarr / Radarr setups.** By H0m3Lab.

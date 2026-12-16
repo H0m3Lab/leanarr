@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-16
+
+### Added
+- App logo: browser tab icon, iPhone home-screen icon, and the logo beside the name on the status and sign-in pages (served without a login). Workers are unchanged apart from the version number.
+
 ## [0.9.4] - 2026-12-12
 
 ### Added

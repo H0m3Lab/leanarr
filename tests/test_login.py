@@ -166,6 +166,22 @@ class LoginTest(unittest.TestCase):
         self.assertEqual(self.req("POST", "/settings", {"mode": "shrink"})[1], "/login")
         self.assertEqual(self.req("POST", "/settings", {"mode": "shrink"}, cookie=s, origin=False)[0], 403)
 
+    def test_logo_served_without_login(self):
+        """0.9.5: the logo and home-screen icon load before sign-in, as images with no active content."""
+        import re
+        self.setup_login()
+        for path, ctype in (("/logo.svg", "image/svg+xml"), ("/apple-touch-icon.png", "image/png")):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+            c.request("GET", path, headers={"Host": f"127.0.0.1:{self.port}"})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            self.assertEqual((r.status, r.getheader("Content-Type"), r.getheader("X-Content-Type-Options")), (200, ctype, "nosniff"))
+        self.assertIsNone(re.search(rb"<script|foreignObject|href=|@import|\son[a-z]+=", L.LOGO_SVG, re.I))
+        self.assertEqual((L.TOUCH_ICON_PNG[1:4], int.from_bytes(L.TOUCH_ICON_PNG[16:20], "big")), (b"PNG", 180))
+        self.assertIn("<link rel='icon' type='image/svg+xml' href='/logo.svg'>", self.req("GET", "/login")[3])
+        self.assertEqual(self.req("GET", "/settings")[1], "/login")
+
     def test_open_routes_stay_open(self):
         self.setup_login()
         self.assertEqual(self.req("GET", "/health")[:1], (200,))
