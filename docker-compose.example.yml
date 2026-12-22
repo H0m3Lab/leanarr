@@ -8,7 +8,7 @@ services:
     restart: unless-stopped
     read_only: true                 # it only writes to the three folders below and /tmp
     tmpfs: [/tmp]
-    cap_drop: [ALL]
+    cap_drop: [ALL]                 # needs the `user:` line above
     security_opt: ["no-new-privileges:true"]
     logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     ports: ["8282:8282"]           # status page + remote worker API

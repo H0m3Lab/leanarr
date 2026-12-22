@@ -725,7 +725,8 @@ def release_finished_seeds():
 
 # ------------------------------------------------------------------ scan + report
 # Results of precheck(), finalize() and uhd_encode() that say "not now" rather than "no": the next scan decides these files again.
-TRY_AGAIN = ("skip: too new", "skip: changed", "skip: original changed", "skip: not enough scratch space")
+# "file gone" too: a library that was not mounted for a while (a file that is really gone loses its row in the same scan).
+TRY_AGAIN = ("skip: too new", "skip: changed", "skip: original changed", "skip: not enough scratch space", "skip: file gone")
 
 
 # Walks the libraries and brings the files table up to date: probe new and changed files, decide what to do with them,
@@ -2143,7 +2144,8 @@ def session_ok(value, login):
 # Proven: tests/test_login.py LoginTest.test_attempt_limit and test_attempt_limit_is_atomic.
 def take_attempt(addr):
     """Check the limit and count this sign-in attempt in one step (under the lock, before the password check), so
-    parallel attempts cannot pass the limit. False = over the limit. A successful sign-in clears the count.
+    parallel attempts cannot pass the limit. False = over the limit. A successful sign-in clears the count; a right
+    LEANARR_UI_PASSWORD only takes back its own attempt.
     Behind a reverse proxy every client shares the proxy's address, so ten wrong guesses lock everyone out for
     15 minutes (accepted: open Leanarr by IP address meanwhile)."""
     with FAILS_LOCK:
@@ -2640,6 +2642,10 @@ def main():
         return
     log(f"Leanarr {VERSION} starting: mode={S('mode')} libraries={CONFIG['libraries']} local={S('local_worker')} "
         f"window={S('window')} remote={'on' if CONFIG['worker_token'] else 'off'} qbit_protection={S('qbit_protection')}")
+    for key in ("window", "remote_window", "dolby_window", "uhd_window"):
+        w = (S(key) or "").strip().lower()
+        if w not in ("always", "", "*", "never", "none", "off") and not window_valid(w):
+            log(f"{SETTINGS[key][2]}: {w!r} is not a valid time range, so it counts as 'never' (use 00:00 to 23:59)")
     if a.scan or a.once:
         scan()
         if a.once:

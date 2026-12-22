@@ -23,6 +23,7 @@ All notable changes to this project are documented here. The format follows
 ### Security
 - The example compose file runs the container read-only, without extra privileges and with capped logs. Add the same
   lines to your own compose file: `read_only` (needs the `tmpfs` line too), `cap_drop`, `security_opt`, `logging`.
+  `cap_drop` needs `user:` set to the owner of your media (a root container without capabilities cannot write other users' files).
 - Every answer carries a content security policy, `nosniff` and a referrer policy; a refused upload or form closes the connection.
 - `LEANARR_UI_PASSWORD`: parallel guesses can no longer pass the attempt limit.
 - The database is made readable by its owner only (a line in the log when that is not possible).

@@ -280,6 +280,7 @@ def build_cmd(ffmpeg, src, dst, job, kind):
 # Both local files are always removed.
 def run_job(srv, job, args):
     jid = job["id"]
+    failed = False
     ext = safe_ext(job["name"])
     src = os.path.join(args.work_dir, f"leanarr-src-{jid}{ext}")
     out = os.path.join(args.work_dir, f"leanarr-out-{jid}.mkv")
@@ -302,13 +303,15 @@ def run_job(srv, job, args):
             srv.call("POST", f"/api/worker/fail/{jid}", {"error": str(e)[:250]})
         except Exception:
             pass
-        time.sleep(args.poll)   # a job that cannot work here (e.g. disk full) goes back in the queue: do not grab it at once again
+        failed = True
     finally:
         for f in (src, out):
             try:
                 os.remove(f)
             except OSError:
                 pass
+    if failed:   # e.g. disk full: do not grab the next job at once. Waits after the cleanup, so the space is free meanwhile
+        time.sleep(args.poll)
 
 
 # ------------------------------------------------------------------ 4K worker (--kind uhd): x265 + VMAF on this PC
@@ -403,6 +406,7 @@ def check_uhd_tools(args):
 # finished file, upload. "kept" and "too-small-gain" are reported without an upload. Local files are always removed.
 def run_uhd(srv, job, args):
     jid, plan = job["id"], job["uhd"]
+    failed = False
     src = os.path.join(args.work_dir, f"leanarr-src-{jid}{safe_ext(job['name'])}")
     out = os.path.join(args.work_dir, f"leanarr-out-{jid}.mkv")
     samples = [os.path.join(args.work_dir, f"leanarr-sample-{jid}-{i}.mkv") for i in range(len(plan["samples"]))]
@@ -510,7 +514,7 @@ def run_uhd(srv, job, args):
             srv.call("POST", f"/api/worker/fail/{jid}", {"error": str(e)[:250]})
         except Exception:
             pass
-        time.sleep(args.poll)   # a job that cannot work here (e.g. disk full) goes back in the queue: do not grab it at once again
+        failed = True
     finally:
         keep_awake(False)
         for f in [src, out, out + ".err"] + samples:
@@ -518,6 +522,8 @@ def run_uhd(srv, job, args):
                 os.remove(f)
             except OSError:
                 pass
+    if failed:   # e.g. disk full: do not grab the next job at once. Waits after the cleanup, so the space is free meanwhile
+        time.sleep(args.poll)
 
 
 # Checks the tools, then asks for jobs forever. After a finished job it asks again at once; it waits

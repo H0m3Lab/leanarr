@@ -65,6 +65,23 @@ class ScanTest(unittest.TestCase):
         L.scan()
         self.assertEqual(self.status(self.path), "kept")
 
+    def test_queued_file_survives_an_unmounted_library(self):
+        self.add(self.path, "candidate", "h264")
+        os.rename(self.path, self.path + ".away")
+        with L.db() as c:
+            row = c.execute("select rowid as id, * from files").fetchone()
+        L.record_result(row, L.precheck(row), "w")   # a worker picks it while the library is away
+        L.scan()
+        os.rename(self.path + ".away", self.path)
+        L.scan()
+        self.assertEqual(self.status(self.path), "candidate")
+
+    def test_retried_file_a_torrent_uses_is_protected(self):
+        self.add(self.path, "skip", "skip: too new (settling)")
+        with mock.patch.object(L, "torrent_files", return_value={os.path.normpath(self.path)}):
+            L.scan()
+        self.assertEqual(self.status(self.path), "protected")
+
     def test_deleted_file_loses_its_row(self):
         gone = os.path.join(self.lib, "gone.mkv")
         self.add(gone, "kept", "original is better")
@@ -104,6 +121,26 @@ class CopyTest(unittest.TestCase):
                 mock.patch.object(L.shutil, "copyfile", side_effect=full), self.assertRaises(OSError):
             L.finalize(row, tmp, 0, "w")
         self.assertEqual(os.listdir(d), ["a.mkv"])
+
+
+class WorkerTest(unittest.TestCase):
+    def test_waits_after_a_failure_with_its_files_gone(self):
+        import types
+        import leanarr_worker as W
+        d = tempfile.mkdtemp()
+
+        class Srv:
+            def download(self, jid, path):
+                with open(path, "wb") as f:
+                    f.write(b"half")
+                raise OSError(28, "No space left on device")
+
+            def call(self, *a):
+                return 200, None
+        args = types.SimpleNamespace(work_dir=d, kind="nvenc", poll=7, ffmpeg="ffmpeg")
+        with mock.patch.object(W.time, "sleep", side_effect=lambda s: self.assertEqual((s, os.listdir(d)), (7, []))) as sl:
+            W.run_job(Srv(), {"id": 1, "name": "a.mkv", "size": 4}, args)
+            sl.assert_called_once()
 
 
 class RestartTest(unittest.TestCase):
