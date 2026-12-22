@@ -42,7 +42,7 @@ def run_child(cmd, **kw):
 def popen_child(cmd, **kw):
     return subprocess.Popen(cmd, env=child_env(), **kw)
 
-VERSION = "0.9.5"
+VERSION = "0.9.6"
 
 
 # --- Log and server connection ---
@@ -302,6 +302,7 @@ def run_job(srv, job, args):
             srv.call("POST", f"/api/worker/fail/{jid}", {"error": str(e)[:250]})
         except Exception:
             pass
+        time.sleep(args.poll)   # a job that cannot work here (e.g. disk full) goes back in the queue: do not grab it at once again
     finally:
         for f in (src, out):
             try:
@@ -509,6 +510,7 @@ def run_uhd(srv, job, args):
             srv.call("POST", f"/api/worker/fail/{jid}", {"error": str(e)[:250]})
         except Exception:
             pass
+        time.sleep(args.poll)   # a job that cannot work here (e.g. disk full) goes back in the queue: do not grab it at once again
     finally:
         keep_awake(False)
         for f in [src, out, out + ".err"] + samples:
@@ -518,8 +520,8 @@ def run_uhd(srv, job, args):
                 pass
 
 
-# Checks the tools, then asks for jobs forever. After a finished or failed job it asks again at once; it
-# waits (--poll) when there was no job, the server was not reachable or the job was refused.
+# Checks the tools, then asks for jobs forever. After a finished job it asks again at once; it waits
+# (--poll) after a failed job, and when there was no job, the server was not reachable or the job was refused.
 # The key may come from the environment. Proven: tests/test_audit_20261209.py WorkerTransport.test_token_not_needed_on_the_command_line.
 def main():
     ap = argparse.ArgumentParser(description="Leanarr remote worker")

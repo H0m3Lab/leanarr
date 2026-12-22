@@ -36,10 +36,9 @@ COPY --from=dovi /out/dovi_tool /usr/local/bin/dovi_tool
 WORKDIR /app
 # the worker program and the Windows installer are only here to be offered at /download/*
 COPY leanarr.py leanarr_worker.py Setup-LeanarrWorker.ps1 /app/
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
 # No USER line: without `user:` in the compose file it runs as root. The example sets the media apps' user, so new files
 # keep the right owner.
 EXPOSE 8282
-# Port 8282 is fixed here: with another LEANARR_PORT the container shows as unhealthy although it works.
-HEALTHCHECK --interval=60s --timeout=10s CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8282/health', timeout=5)"
+HEALTHCHECK --interval=60s --timeout=10s --start-period=30s CMD ["python3", "-c", "import os,http.client as h; c=h.HTTPConnection('127.0.0.1', int(os.environ.get('LEANARR_PORT', '8282')), timeout=8); c.request('GET', '/health'); r=c.getresponse(); r.read(); c.close(); raise SystemExit(r.status != 200)"]
 ENTRYPOINT ["python3", "/app/leanarr.py"]

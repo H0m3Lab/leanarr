@@ -42,7 +42,7 @@ param(
 # Any PowerShell error stops the script, so a half-finished step is never built upon.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$InstallerVersion = '0.9.5'   # = VERSION in leanarr.py / leanarr_worker.py (the server serves the installer of its own tag)
+$InstallerVersion = '0.9.6'   # = VERSION in leanarr.py / leanarr_worker.py (the server serves the installer of its own tag)
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $Server = $Server.TrimEnd('/'); $Source = $Source.TrimEnd('/')
 if ($Source -notmatch '^https://') { throw '-Source must be an https:// address.' }

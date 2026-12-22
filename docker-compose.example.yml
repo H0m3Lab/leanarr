@@ -6,6 +6,11 @@ services:
     container_name: leanarr
     user: "99:100"                 # same user/group as your other media apps, so file ownership stays the same
     restart: unless-stopped
+    read_only: true                 # it only writes to the three folders below and /tmp
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
     ports: ["8282:8282"]           # status page + remote worker API
     env_file: .env
     environment:

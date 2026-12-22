@@ -60,7 +60,7 @@ def run_child(cmd, **kw):
 def popen_child(cmd, **kw):
     return subprocess.Popen(cmd, env=child_env(), **kw)
 
-VERSION = "0.9.5"
+VERSION = "0.9.6"
 
 
 # --- Settings: environment (CONFIG) and the settings page (SETTINGS) ---
@@ -702,6 +702,8 @@ def torrent_files():
 # a tracker with a rule in seed_rules.json, once the ratio or the seeding time is reached. The files on disk always stay
 # (deleteFiles=false). (untested) With "Release finished seeds" off it only logs what it would remove.
 def release_finished_seeds():
+    if not SEED_RULES:   # nothing to check, so an unreachable qBittorrent is no reason to scan again in 5 minutes
+        return
     qb = Qbit()
     for t in qb.get("/api/v2/torrents/info"):
         if t.get("state") not in ("stoppedUP", "pausedUP") or t.get("progress", 0) < 1:
@@ -722,6 +724,10 @@ def release_finished_seeds():
 
 
 # ------------------------------------------------------------------ scan + report
+# Results of precheck(), finalize() and uhd_encode() that say "not now" rather than "no": the next scan decides these files again.
+TRY_AGAIN = ("skip: too new", "skip: changed", "skip: original changed", "skip: not enough scratch space")
+
+
 # Walks the libraries and brings the files table up to date: probe new and changed files, decide what to do with them,
 # mark everything a torrent uses as protected. It changes no media file. ffprobe only runs on new or changed files.
 def scan():
@@ -735,6 +741,12 @@ def scan():
         c.execute("update files set status='candidate', worker=null, lease_until=null "
                   "where status='working' and lease_until < ?", (time.time(),))
         audio_reclassify(c, c.execute("select path, atracks, audio_status from files where audio_status='wait'").fetchall())
+        # skipped for a passing reason (too new, changed, no scratch space): decide again instead of never.
+        # Proven: tests/test_fixes_096.py ScanTest.test_too_new_file_comes_back
+        for r in c.execute("select * from files where status='skip' and vcodec is not null and "
+                           + " or ".join(["reason like ?"] * len(TRY_AGAIN)).join("()"), [x + "%" for x in TRY_AGAIN]).fetchall():
+            st, reason, est, uhd = decide(r, r["size"], r["path"])
+            c.execute("update files set status=?, reason=?, est_saving=?, uhd=? where path=?", (st, reason, est, uhd, r["path"]))
         known = {r["path"]: (r["size"], r["mtime"], r["status"], r["atracks"], r["audio_status"])
                  for r in c.execute("select path,size,mtime,status,atracks,audio_status from files")}
         # files Leanarr itself wrote: a finished 4K re-encode is still 4K above the floor and must not come back
@@ -826,9 +838,17 @@ def scan():
                         elif arow["audio_status"] == "protected":
                             audio_reclassify(c, [arow])
     with db() as c:
-        # Files that are gone lose their row; 'done' rows stay, they hold the space saved. A library that is not mounted
-        # looks the same as deleted files, so its other rows go too and are probed again later.
+        # Files that are gone lose their row; 'done' rows stay, they hold the space saved. A library without a single video is
+        # taken for "not mounted", not "all deleted": its rows stay, with what was already tried and rejected.
+        # Proven: tests/test_fixes_096.py ScanTest.test_missing_library_keeps_its_rows
+        roots = [os.path.join(lib.rstrip("/"), "") for lib in CONFIG["libraries"]]
+        empty = [lib for lib in roots if not any(p.startswith(lib) for p in on_disk)]
+        for lib in empty:
+            if any(p.startswith(lib) for p in known):
+                log(f"no videos found in {lib} (not mounted?): its records are kept")
         for p in set(known) - on_disk:
+            if p.startswith(tuple(empty)):
+                continue
             c.execute("delete from files where path=? and status!='done'", (p,))
     log(f"scan: {seen} video files, {probed} newly probed, {time.time() - start:.0f} s")
 
@@ -875,17 +895,30 @@ def print_report():
 
 
 # ------------------------------------------------------------------ encoding helpers (shared idea with leanarr_worker.py)
-# True if the current local time is inside "HH:MM-HH:MM" (may run past midnight). An impossible time such as 24:00 raises.
+# True if the current local time is inside "HH:MM-HH:MM" (may run past midnight).
+# Hours that make no sense (24:00, a typo in the environment) count as "never": raising here would end a worker thread.
+# Proven: tests/test_fixes_096.py WindowTest.
 def in_window(spec):
     w = (spec or "").strip().lower()
     if w in ("always", "", "*"):
         return True
     if w in ("never", "none", "off"):
         return False
+    if not window_valid(w):
+        return False
     a, b = w.split("-")
     now = dt.datetime.now().time()
     ta, tb = dt.time.fromisoformat(a.strip()), dt.time.fromisoformat(b.strip())
     return ta <= now < tb if ta < tb else (now >= ta or now < tb)
+
+
+def window_valid(w):
+    try:
+        a, b = w.split("-")
+        dt.time.fromisoformat(a.strip()), dt.time.fromisoformat(b.strip())
+        return True
+    except ValueError:
+        return False
 
 
 def stream_args(info, ten_bit):
@@ -1044,7 +1077,7 @@ def finalize(row, tmp, t0, who):
     """Verify the encoded file `tmp`, check protection again, replace the original safely. `who` = the worker's name.
     Returns a result text (see record_result). `tmp` is always removed. The original is only replaced or removed at
     the very end, after every check has passed."""
-    src = row["path"]
+    src, part = row["path"], None
     try:
         group = ignored_group(src)   # the group was added to the list while this job ran
         if group:
@@ -1133,14 +1166,15 @@ def finalize(row, tmp, t0, who):
         arr_rescan(final)
         return "done"
     finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        for x in (tmp, part):   # .part still there = the copy failed (e.g. disk full); never leave it in the library
+            if x and os.path.exists(x):
+                os.remove(x)
 
 
 # Stores a result text in the files table. The first word decides the status:
 # "done" (finalize() already stored it), "retry: " (already back in the queue), "protected", "too-small-gain", "kept", "skip",
-# anything else = failed. Only 'candidate' files are tried again. Protected files come back through the scan, skipped ones
-# when settings are saved (reclassify_all), and failed, kept and too-small-gain ones only when the file itself changes.
+# anything else = failed. Only 'candidate' files are tried again. Protected files and "not now" skips (TRY_AGAIN) come back
+# through the scan, other skipped ones when settings are saved (reclassify_all), and failed, kept and too-small-gain ones only when the file itself changes.
 def record_result(row, result, who):
     if result == "done":
         return
@@ -1176,8 +1210,10 @@ def next_candidate(uhd=0):
 
 
 # Shrinks 1080p/720p files on this server, one at a time, forever (once=True: until the queue is empty).
-# A job cut off by a restart stays 'working' until its 48 h lease runs out; the scan then puts it back.
 def local_worker(once=False):
+    if not once:   # a job that was running when Leanarr stopped goes back into the queue (--once may run beside the server)
+        with db() as c:
+            c.execute("update files set status='candidate', worker=null, lease_until=null where status='working' and worker='local'")
     while True:
         ok = S("mode") == "shrink" and S_bool("local_worker") and (once or in_window(S("window")))
         if not ok:
@@ -1985,8 +2021,8 @@ def save_settings(form):
                         raise ValueError
                 except ValueError:
                     errors.append(f"{label}: must be a number between {lo} and {hi}"); continue
-            if key in ("window", "remote_window", "dolby_window", "uhd_window") and v.lower() not in ("always", "never", "none", "off")                     and not re.fullmatch(r"\d\d:\d\d-\d\d:\d\d", v):
-                errors.append(f"{label}: use HH:MM-HH:MM, 'always' or 'never'"); continue
+            if key in ("window", "remote_window", "dolby_window", "uhd_window") and v.lower() not in ("always", "never", "none", "off")                     and not (re.fullmatch(r"\d\d:\d\d-\d\d:\d\d", v) and window_valid(v)):
+                errors.append(f"{label}: use HH:MM-HH:MM (00:00 to 23:59), 'always' or 'never'"); continue
             if key == "library_order":
                 libs = {l.rstrip("/") for l in CONFIG["libraries"]}
                 parts = [x.strip().rstrip("/") for x in v.split(",") if x.strip()]
@@ -2144,6 +2180,9 @@ def login_page(msg=""):
         "<button>Sign in</button></form></div>"), nav=False)
 
 
+UPLOADS, UPLOADS_LOCK = set(), threading.Lock()   # job numbers whose result is being received or checked right now
+
+
 # --- Web server: every request comes through here ---
 # Who may call what:
 #   /setup, /login, /logout              anyone (first login, sign in; sign out needs a valid session to do anything)
@@ -2152,6 +2191,11 @@ def login_page(msg=""):
 #   /api/worker/*                        the worker token (authed)
 # Proven: tests/test_login.py LoginTest.test_open_routes_stay_open, test_first_run_sends_everyone_to_setup and
 # test_session_cookie_and_flags.
+# What a page may load: its own inline style and script (the Copy buttons), the logo, nothing from elsewhere.
+CSP = ("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; "
+       "base-uri 'none'; frame-ancestors 'none'")
+
+
 class Web(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # a client that stops sending mid-request cannot hold a thread forever (long enough for a slow worker upload)
@@ -2160,6 +2204,28 @@ class Web(BaseHTTPRequestHandler):
     # Python's own line per request is switched off; what matters goes through log().
     def log_message(self, *a):
         pass
+
+    def handle_one_request(self):
+        self.body_read = False   # one handler object serves every request on a connection
+        super().handle_one_request()
+
+    # "Go on, send the body" (curl asks for it) is not the answer yet: no extra headers, the connection stays open.
+    def handle_expect_100(self):
+        self.send_response_only(100)
+        super().end_headers()
+        return True
+
+    # Every answer passes here. An answer sent before the request's body was read closes the connection, so the unread rest
+    # is never taken for the next request. Proven: tests/test_fixes_096.py WebTest.test_unread_body_is_not_the_next_request
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Referrer-Policy", "same-origin")
+        if self.command in ("POST", "PUT") and not self.body_read:
+            self.close_connection = True
+            self.send_header("Connection", "close")
+        super().end_headers()
 
     def send(self, code, body=b"", ctype="text/plain; charset=utf-8", headers=None):
         if isinstance(body, str):
@@ -2229,19 +2295,19 @@ class Web(BaseHTTPRequestHandler):
 
     # Proven: tests/test_login.py LoginTest.test_oversized_form_refused.
     def read_form(self):
-        """The posted form, or None (after answering 413 and closing the connection) if it is not 0-64 KB:
-        a cut-off form could save a wrong value."""
+        """The posted form, or None after answering 411 (no fixed length) or 413 (not 0-64 KB) and closing the
+        connection: a cut-off form could save a wrong value."""
+        if self.headers.get("Transfer-Encoding"):
+            self.send(411, "send the form with a Content-Length")
+            return None
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             n = -1
         if not 0 <= n <= 64 * 1024:
-            self.close_connection = True
-            self.send_response(413)
-            self.send_header("Content-Length", "0")
-            self.send_header("Connection", "close")
-            self.end_headers()
+            self.send(413)
             return None
+        self.body_read = True
         return urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"), keep_blank_values=True)
 
     def ui_ok(self):
@@ -2263,10 +2329,7 @@ class Web(BaseHTTPRequestHandler):
         got = self.headers.get("Authorization", "")
         if got.startswith("Basic "):
             addr = self.client_address[0]
-            with FAILS_LOCK:
-                n, first = FAILS.get(addr, (0, 0))
-                locked = n >= MAX_FAILS and time.time() - first <= FAIL_WINDOW
-            if locked:
+            if not take_attempt(addr):   # counted before the check, so parallel guesses cannot pass the limit
                 body = b"Too many failed sign-ins. Wait 15 minutes."
                 self.send_response(429)
                 self.send_header("Content-Type", "text/plain")
@@ -2277,10 +2340,12 @@ class Web(BaseHTTPRequestHandler):
             try:
                 if hmac.compare_digest(base64.b64decode(got[6:]).decode("utf-8", "replace").split(":", 1)[-1]
                                        .encode(), pw.encode()):
+                    with FAILS_LOCK:   # the right password is not an attempt: take it back
+                        n, first = FAILS.get(addr, (1, 0))
+                        FAILS[addr] = (max(0, n - 1), first)
                     return True
             except ValueError:
                 pass
-            take_attempt(addr)
             log(f"web sign-in failed from {addr}")
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="Leanarr"')
@@ -2360,6 +2425,7 @@ class Web(BaseHTTPRequestHandler):
     # Body of a worker request. Only called after authed(), so the size is not limited.
     def read_json(self):
         n = int(self.headers.get("Content-Length") or 0)
+        self.body_read = not self.headers.get("Transfer-Encoding")
         return json.loads(self.rfile.read(n) or b"{}")
 
     def do_GET(self):
@@ -2368,7 +2434,7 @@ class Web(BaseHTTPRequestHandler):
         if self.path in ("/logo.svg", "/apple-touch-icon.png"):
             svg = self.path == "/logo.svg"
             return self.send(200, LOGO_SVG if svg else TOUCH_ICON_PNG, "image/svg+xml" if svg else "image/png",
-                             {"X-Content-Type-Options": "nosniff", "Cache-Control": "public, max-age=86400"})
+                             {"Cache-Control": "public, max-age=86400"})
         if self.path in ("/", "/index.html", "/settings", "/worker-setup") or self.path.startswith("/report.json"):
             if not self.ui_ok():
                 return
@@ -2382,6 +2448,12 @@ class Web(BaseHTTPRequestHandler):
         if self.path.startswith("/report.json"):
             return self.send(200, json.dumps(report_data(), default=str), "application/json")
         if self.path == "/health":
+            try:
+                with db() as c:
+                    c.execute("select count(*) from settings").fetchone()
+            except sqlite3.Error as e:
+                print(f"health: database: {e}", flush=True)
+                return self.send(503, "database problem")
             return self.send(200, "ok")
         if self.path == "/version":   # workers update to this release from worker_source (HTTPS), never from here
             return self.send(200, VERSION)
@@ -2452,6 +2524,8 @@ class Web(BaseHTTPRequestHandler):
         if m:
             body = self.read_json()
             row = job_row(int(m.group(1)))
+            if row and row["id"] in UPLOADS:   # another worker's result of this job is being checked: that one decides
+                return self.send(200, "ok")
             if row:
                 err = str(body.get("error"))[:250]
                 if re.search(r"(?i)download incomplete|timed out|connection|reset by peer|server not reachable"
@@ -2493,7 +2567,8 @@ class Web(BaseHTTPRequestHandler):
 
     # PUT /api/worker/result/<id>: the worker's encoded file. The answer comes after all checks and the replace, which can take
     # minutes. The upload is matched by job number only, so a late one counts as the current holder's; the checks in finalize()
-    # are the same for everyone.
+    # are the same for everyone. One upload per job at a time: two workers can hold the same job when a time limit ran out, and
+    # both would write the same file. Proven: tests/test_fixes_096.py WebTest.test_second_upload_of_a_job_is_refused
     def do_PUT(self):
         m = re.fullmatch(r"/api/worker/result/(\d+)", self.path)
         if not m or not self.authed():
@@ -2501,6 +2576,18 @@ class Web(BaseHTTPRequestHandler):
         row = job_row(int(m.group(1)))
         if not row:
             return self.send(404, "no such job (expired or already handled)")
+        with UPLOADS_LOCK:
+            if row["id"] in UPLOADS:
+                return self.send(409, "another upload of this job is running")
+            UPLOADS.add(row["id"])
+        try:
+            self.take_result(row)
+        finally:
+            with UPLOADS_LOCK:
+                UPLOADS.discard(row["id"])
+
+    # The part of the upload after the checks above: receive, verify, replace, answer.
+    def take_result(self, row):
         os.makedirs(CONFIG["work_dir"], exist_ok=True)
         tmp = os.path.join(CONFIG["work_dir"], f"remote-{row['id']}{'.video' if row['uhd'] else ''}.mkv")
         left = int(self.headers.get("Content-Length") or 0)
@@ -2511,6 +2598,7 @@ class Web(BaseHTTPRequestHandler):
                     break
                 f.write(chunk)
                 left -= len(chunk)
+        self.body_read = not left
         if left:
             os.remove(tmp)
             record_result(row, "failed: upload incomplete", row["worker"] or "remote")
@@ -2540,6 +2628,10 @@ def main():
                     help="remove the web login; the next person to open the page creates a new one")
     a = ap.parse_args()
     init_db()
+    try:
+        os.chmod(CONFIG["db"], 0o600)   # holds the password hash and the key that signs sessions
+    except OSError as e:   # another owner, or a share without file modes: never a reason not to start
+        log(f"could not make the database private ({e}); let the container's user own it")
     if a.reset_login:
         reset_login()
         print("Web login removed. The next person to open the page creates a new one.")

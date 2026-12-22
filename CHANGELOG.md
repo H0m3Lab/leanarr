@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-22
+
+### Fixed
+- A file skipped because it was too new (or changed, or because scratch space was short) is decided again at the next scan.
+  It used to stay skipped until the settings were saved.
+- A library folder that is not mounted no longer wipes what Leanarr knows about its files (rejected and failed results).
+- Working hours such as `20:00-24:00` are refused on the settings page; before, they silently stopped a worker.
+- A job this server was encoding when it was restarted goes back in the queue at once instead of after 48 hours.
+- Two workers holding the same job can no longer write the same upload file; the second one is refused.
+- A copy that fails halfway (disk full) no longer leaves a hidden `.part` file in the library.
+- A worker waits before asking for the next job after a failed one, so a full disk no longer makes it loop.
+- Without seed rules, an unreachable qBittorrent no longer causes a full scan every 5 minutes.
+- Container health check: follows `LEANARR_PORT` and also checks the database.
+
+### Security
+- The example compose file runs the container read-only, without extra privileges and with capped logs. Add the same
+  lines to your own compose file: `read_only` (needs the `tmpfs` line too), `cap_drop`, `security_opt`, `logging`.
+- Every answer carries a content security policy, `nosniff` and a referrer policy; a refused upload or form closes the connection.
+- `LEANARR_UI_PASSWORD`: parallel guesses can no longer pass the attempt limit.
+- The database is made readable by its owner only (a line in the log when that is not possible).
+
 ### Docs
 - Plain-English code comments, section by section (no code changes).
 
@@ -278,7 +299,8 @@ First public release.
 - Docker image, example Compose file, `.env.example`, MIT license.
 - Project docs (CLAUDE.md, this changelog) and CI (lint, Docker build, secret scan).
 
-[Unreleased]: https://github.com/H0m3Lab/leanarr/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/H0m3Lab/leanarr/compare/v0.9.6...HEAD
+[0.9.6]: https://github.com/H0m3Lab/leanarr/compare/v0.9.5...v0.9.6
 [0.7.2]: https://github.com/H0m3Lab/leanarr/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/H0m3Lab/leanarr/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/H0m3Lab/leanarr/compare/v0.6.0...v0.7.0
