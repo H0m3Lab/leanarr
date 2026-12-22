@@ -2628,8 +2628,10 @@ def main():
                     help="remove the web login; the next person to open the page creates a new one")
     a = ap.parse_args()
     init_db()
-    try:
-        os.chmod(CONFIG["db"], 0o600)   # holds the password hash and the key that signs sessions
+    try:   # it holds the password hash and the key that signs sessions; -wal and -shm hold parts of the same data
+        for name in (CONFIG["db"], CONFIG["db"] + "-wal", CONFIG["db"] + "-shm"):
+            if os.path.exists(name):
+                os.chmod(name, 0o600)
     except OSError as e:   # another owner, or a share without file modes: never a reason not to start
         log(f"could not make the database private ({e}); let the container's user own it")
     if a.reset_login:
