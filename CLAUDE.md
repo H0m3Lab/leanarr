@@ -72,7 +72,7 @@ seed_rules.example.json     copy to seed_rules.json (git-ignored); real tracker 
 
 CI (`.github/workflows/ci.yml`) runs the compile check, ruff, a JSON check of the example rules,
 the unit tests (`python -m unittest discover -s tests`), the Docker build, and a gitleaks history scan. Tests cover
-the web login only so far. Test real changes in
+the web login, queue, scan, uploads and worker transport. Test real changes in
 `report` mode first, then `shrink` on a **copy** of a few files, never on a live library.
 
 ## Configuration
