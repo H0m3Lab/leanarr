@@ -26,7 +26,9 @@ still needs breaks the torrent (and can earn you a hit & run on private trackers
    encoded again at a higher quality (lower CQ/CRF, down to 10). If that can't reach the floor, the original stays.
 7. **Replaces safely:** the new file is copied next to the original as a hidden `.part`, then renamed over it
    (MP4/AVI become `.mkv`). Sonarr/Radarr get a rescan for that show/movie.
-8. **Report mode (default)** changes nothing and shows what it *would* shrink and the estimated saving.
+8. **Report mode (default)** shrinks nothing and shows what it *would* shrink and the estimated saving. The seed
+   release (step 4), the Dolby/audio steps and 4K mode have their own switches: once switched on, they really make
+   their changes, in report mode too.
 
 ### Dolby track for DTS-only files (optional)
 
