@@ -17,6 +17,16 @@ verified and clearly smaller.
   * optional 4K mode: 4K files above a bitrate floor (remux size) are re-encoded with x265 on this server, keeping
     HDR10 and Dolby Vision (dovi_tool), and kept only if their measured quality (VMAF) reaches the target
 
+How it fits together
+  main() starts everything in one process: the web server (status, settings, login, worker API), local_worker()
+  (1080p/720p on this CPU), audio_worker() (audio step), uhd_worker() (4K on this CPU), and the scan loop itself.
+  They share one table, `files` (one row per video), and hand out work through its status columns.
+  Reads and writes: the database (LEANARR_DB, plus seed_rules.json next to it, read only), LEANARR_WORK_DIR
+  (temporary results), and the library folders (a hidden .leanarr-*.part, then the finished file).
+  Talks to: qBittorrent (which files are in use; can remove finished torrents), Sonarr and Radarr (rescan).
+  Runs: ffmpeg, ffprobe, mkvmerge, vmaf and dovi_tool, most of them through `nice`.
+  Not trusted: media files and their names and tags, everything a browser sends, and what remote workers upload.
+
 Run:  python3 leanarr.py            (daemon: web UI + API + scanner + local worker)
       python3 leanarr.py --scan     (one scan, print the report, exit)
       python3 leanarr.py --once     (one scan + shrink everything eligible now with the local worker)
@@ -28,8 +38,11 @@ import urllib.error, urllib.parse, urllib.request, http.cookiejar, http.cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+# --- Child processes: the only way this app starts another program ---
 # Child processes (ffmpeg, ffprobe, mkvmerge, vmaf, dovi_tool) parse untrusted media files: they get only what they
-# need to run, never the app's keys and passwords (2026-12-09 audit).
+# need to run, never the app's keys and passwords.
+# Proven: tests/test_audit_20261209.py ChildEnvironment.test_children_never_get_the_keys and
+# ChildEnvironment.test_every_child_process_goes_through_child_env.
 CHILD_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "TZ", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR",
                   "SYSTEMDRIVE", "PATHEXT", "COMSPEC", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "USERPROFILE",
                   "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES",
@@ -50,6 +63,7 @@ def popen_child(cmd, **kw):
 VERSION = "0.9.5"
 
 
+# --- Settings: environment (CONFIG) and the settings page (SETTINGS) ---
 def env(name, default):
     return os.environ.get(name, default)
 
@@ -65,8 +79,8 @@ CONFIG = {
     "port": int(env("LEANARR_PORT", "8282")),
     "worker_token": env("LEANARR_WORKER_TOKEN", ""),
     "ui_password": env("LEANARR_UI_PASSWORD", ""),
-    # extra host names the web UI may be opened under when no UI password is set (IP addresses and localhost
-    # always work); any other name is refused, so a DNS-rebinding page cannot reach the UI
+    # extra host names the first login may be created under (IP addresses and localhost always work). Only checked
+    # until the login exists, see Web.host_ok(); after that any name works, but every page needs the session cookie
     "allowed_hosts": [h.strip().lower() for h in env("LEANARR_ALLOWED_HOSTS", "").split(",") if h.strip()],
     # Windows workers install and update only from here (HTTPS), at the tag of this server's VERSION
     "worker_source": env("LEANARR_WORKER_SOURCE", "https://raw.githubusercontent.com/H0m3Lab/leanarr").rstrip("/"),
@@ -74,6 +88,7 @@ CONFIG = {
     # page offers plain http, which sends the worker key and the videos across the network unencrypted
     "worker_url": env("LEANARR_WORKER_URL", "").rstrip("/"),
     # reverse proxies (exact IP addresses) whose X-Forwarded-Proto is believed; anyone else's is ignored
+    # Proven: tests/test_audit_20261209.py ForwardedProto.test_forwarded_proto_only_from_a_trusted_proxy
     "trusted_proxies": {p.strip() for p in env("LEANARR_TRUSTED_PROXIES", "").split(",") if p.strip()},
     "qbit_url": env("QBIT_URL", "http://qbittorrent:8080").rstrip("/"),
     "qbit_user": env("QBIT_USER", ""),
@@ -84,7 +99,9 @@ CONFIG = {
     "radarr_key": env("RADARR_API_KEY", ""),
 }
 
-# editable settings: (default, kind, label, help)
+# Editable settings: (default, kind, label, help). kind = a list of choices, "bool", "text", "int:low:high" or
+# "float:low:high". save_settings() checks what the page sends; a default that comes from the environment is not
+# checked here.
 SETTINGS = {
     "mode": (env("LEANARR_MODE", "report"), ["report", "shrink"], "Mode",
              "report = only list what would be shrunk; shrink = really do it"),
@@ -181,6 +198,7 @@ SETTINGS = {
                       "Finish these libraries first, in this order, comma-separated (e.g. /media/movies,/media/tv). "
                       "Inside a library, and when empty: biggest saving first."),
 }
+# --- Fixed limits ---
 DOLBY_CODECS = ("ac3", "eac3", "truehd")
 UHD_WIDTH = 3000
 UHD_LEASE = 3 * 24 * 3600   # 4K worker jobs; every progress report extends it
@@ -191,6 +209,7 @@ FLOOR_MAX_STEP = 4          # 1080p/720p: at most this many CQ/CRF steps lower p
 FLOOR_STEP_GAIN = 1.12      # rough bitrate gain per CQ/CRF step lower (used to size the retry step)
 
 
+# "0.7.1" -> (0, 7, 1). Anything unreadable becomes (0,), which counts as older than every real version.
 def version_tuple(v):
     try:
         return tuple(int(x) for x in str(v).split(".")[:3])
@@ -213,18 +232,23 @@ def next_uhd_crf(crf, scores, mbps, plan):
     nxt = max(UHD_FLOOR_CRF, crf - min(4, max(1, math.ceil(6 * math.log2(floor / max(mbps, 0.1))))))
     return None, (nxt if nxt < crf else None), \
         f"bitrate floor {floor:.0f} Mbps not reached even at CRF {crf} (~{mbps:.0f} Mbps)"
+# --- File names, codecs and seeding rules ---
 VMAF_MODEL = env("LEANARR_VMAF_MODEL", "/opt/vmaf/vmaf_4k_v0.6.1.json")
 COMMENTARY = re.compile(r"(?i)comment")
 
 VIDEO_EXT = re.compile(r"(?i)\.(mkv|mp4|m4v|avi|mov|wmv|mpg|mpeg|ts|m2ts|vob|flv|webm)$")
+# Samples and bonus material are never touched.
 SKIP_PATH = re.compile(r"(?i)(^|/)(sample|samples|extras|featurettes|behind the scenes|trailers|other)(/|$)"
                        r"|[ ._-]sample[ ._-]|/sample\.[^/]+$")
+# Rough share of the size that HEVC saves per old codec. Only used to sort the queue and for the estimates on the page;
+# the real saving is measured by verify().
 EST_SAVING = {"h264": 0.45, "mpeg2video": 0.65, "vc1": 0.6, "mpeg4": 0.5, "msmpeg4v3": 0.55,
               "wmv3": 0.55, "mpeg1video": 0.6, "theora": 0.5}
 H = 3600
 # Seeding rules for "release finished seeds", one entry per tracker, read from seed_rules.json next to the
 # database (see seed_rules.example.json). No file = no rules = Leanarr never releases a torrent.
 #   {"MyTracker": {"hosts": ["tracker.example.org"], "ratio": 1.0, "single_hours": 48, "pack_hours": 144}}
+# Read once at start. A broken seed_rules.json stops the app with an error instead of guessing a rule.
 def load_seed_rules():
     path = env("LEANARR_SEED_RULES", os.path.join(os.path.dirname(CONFIG["db"]) or ".", "seed_rules.json"))
     if not os.path.exists(path):
@@ -237,16 +261,26 @@ def load_seed_rules():
 
 
 SEED_RULES = load_seed_rules()
+# Held while picking a job and marking it taken, so two workers never get the same file.
 CLAIM_LOCK = threading.Lock()
 
 
 # ------------------------------------------------------------------ db + settings
+# One short-lived connection per use: several threads work at the same time and sqlite connections cannot be shared.
 def db():
     c = sqlite3.connect(CONFIG["db"], timeout=60)
     c.row_factory = sqlite3.Row
     return c
 
 
+# Creates missing tables and columns. Only ever adds, so an existing database keeps working after an update.
+# files.status (the shrink):
+#   candidate = waiting for a worker         working = a worker has it until lease_until
+#   protected = a torrent uses it            done = replaced by a smaller file
+#   skip = nothing to do                     kept = tried, the original is the better choice
+#   too-small-gain = tried, saves too little failed = something went wrong (reason and error say what)
+# files.audio_status (the audio step, separate): candidate, working, protected, done, skip, failed, and
+#   wait = try again after the next scan.
 def init_db():
     os.makedirs(os.path.dirname(CONFIG["db"]) or ".", exist_ok=True)
     with db() as c:
@@ -276,6 +310,7 @@ def init_db():
                 c.execute(f"alter table files add column {col} {typ}")
 
 
+# Current value of one editable setting: what the settings page saved, else the default from the environment.
 def S(key):
     with db() as c:
         r = c.execute("select value from settings where key=?", (key,)).fetchone()
@@ -286,6 +321,7 @@ def S_bool(key):
     return str(S(key)).lower() in ("true", "1", "yes", "on")
 
 
+# Stops a look-alike host name from getting another tracker's (shorter) seeding rule. (untested)
 def host_match(host, rule_host):
     """True if host is rule_host or a sub-domain of it (never just a name that ends the same)."""
     host, rule_host = host.lower().rstrip("."), rule_host.lower().rstrip(".")
@@ -295,12 +331,15 @@ def host_match(host, rule_host):
 # Encoder options the "extra options" settings may use. Each takes exactly one value. Anything else (inputs,
 # outputs, filters, -attach, -dump_attachment, ...) is refused, so a setting can never read or write other files.
 # Keep this list equal to EXTRA_OPTIONS in leanarr_worker.py (the worker checks again before it runs ffmpeg).
+# (untested: only the x265 file options below have tests)
 EXTRA_OPTIONS = {
     "-tune", "-rc", "-b:v", "-maxrate", "-minrate", "-bufsize", "-spatial-aq", "-temporal-aq", "-aq-strength",
     "-rc-lookahead", "-bf", "-b_ref_mode", "-refs", "-g", "-keyint_min", "-multipass", "-qmin", "-qmax",
     "-nonref_p", "-weighted_pred", "-profile:v", "-level", "-tier", "-x265-params",
 }
 # x265-params keys that name files; refused along with any value containing a path character
+# Proven: tests/test_audit_20261209.py X265FileOptions.test_every_copy_refuses_file_options and
+# test_both_copies_share_one_list
 X265_FILE_KEYS = ("csv", "analysis", "qpfile", "zonefile", "scaling-list", "lambda-file", "recon", "dolby-vision-rpu",
                   "dhdr10-info", "film-grain", "aom-film-grain", "stats", "abr-ladder", "nalu-file")
 
@@ -320,6 +359,7 @@ def x265_file_key(text):
     return any(c in text for c in "'\"\\") or any(x265_key(i).startswith(X265_FILE_KEYS) for i in text.split(":"))
 
 
+# Checked when the setting is saved, before use, and again by the worker.
 def extra_problem(text):
     """None if the extra ffmpeg options are safe to use, else why not."""
     try:
@@ -364,6 +404,7 @@ def safe_extra(text):
     return shlex.split(text or "")
 
 
+# Prints a line and stores it for "Recent activity" on the status page. A database problem never stops the caller.
 def log(msg):
     print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}", flush=True)
     try:
@@ -378,6 +419,7 @@ def gb(x):
 
 
 # ------------------------------------------------------------------ probing + classification
+# Facts about a media file as ffprobe reports them. Raises if the file cannot be read.
 def ffprobe(path):
     out = run_child(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path],
                          capture_output=True, text=True, timeout=300)
@@ -386,12 +428,14 @@ def ffprobe(path):
     return json.loads(out.stdout)
 
 
+# The real picture track: cover art also counts as a video track in ffprobe, so it is left out.
 def main_video(info):
     vids = [s for s in info.get("streams", []) if s.get("codec_type") == "video"
             and not (s.get("disposition") or {}).get("attached_pic")]
     return vids[0] if vids else None
 
 
+# "Dolby Vision", "HDR10", "HLG" or "" (normal picture).
 def hdr_kind(v):
     tags = (v.get("codec_tag_string") or "").lower()
     side = " ".join(str(sd.get("side_data_type", "")) for sd in v.get("side_data_list") or []).lower()
@@ -410,6 +454,7 @@ def group_list(text):
     return [x for x in names if x]
 
 
+# Proven: tests/test_ignore_groups.py IgnoreGroupsTest.test_name_matching.
 def ignored_group(path):
     """The ignored release group this file name ends in (Movie.2020.1080p-GroupA+.mkv -> groupa), or None.
     Compared with the end of the name, not split at the last '-', because some group names contain a '-'."""
@@ -422,6 +467,10 @@ def ignored_group(path):
     return next((g for g in groups if stem.endswith("-" + g)), None)
 
 
+# The order matters: facts that make a file unusable first, then 4K (its own rules), then codec and HDR.
+# "Unusual stream layout" is skipped because the encoders replace the first video track, which would be the cover art.
+# Changed "ignore release groups" settings reach the queue through here.
+# Proven: tests/test_ignore_groups.py IgnoreGroupsTest.test_save_applies_to_queue_and_back.
 def decide(f, size, path):
     """(status, reason, est_saving, uhd) from stored facts + current settings (a settings change needs no re-probe).
     f: vcodec, hdr, duration, layout_ok, width, dv_profile (a probe_fields() dict or a files row)."""
@@ -461,6 +510,7 @@ def decide_uhd(f, size):
     return "candidate", f"4K {mbps:.0f} Mbps {f['hdr'] or 'SDR'} -> x265 (quality-checked)", est, 1
 
 
+# The ffprobe answer cut down to the columns of the files table.
 def probe_fields(info):
     v = main_video(info)
     streams = info.get("streams", [])
@@ -504,6 +554,7 @@ def is_commentary(t):
     return t["comment"] or bool(COMMENTARY.search(t["title"]))
 
 
+# File tags may hold a 2-letter code (en) while the setting holds 3 letters (eng): the start has to match.
 def lang_in(lang, wanted):
     return lang in wanted or (len(lang) == 2 and any(w.startswith(lang) for w in wanted))
 
@@ -512,6 +563,8 @@ def audio_work_enabled():
     return S("dolby_mode") == "add" or S_bool("drop_commentary") or bool(S("audio_languages").strip())
 
 
+# The rules of the audio step. A file never loses all its audio: if every track is commentary, or none has a wanted
+# language, tracks are kept. (untested)
 def audio_plan(path, tracks, allow_dolby):
     """What the audio step would change in one file: (plan, reason). plan is None when nothing changes.
     plan = {keep_a: audio indexes kept (in order), keep_s: subtitle indexes kept, dolby_src: audio index or None}"""
@@ -541,6 +594,7 @@ def audio_plan(path, tracks, allow_dolby):
         if dts:
             src = next((i for i in dts if auds[i]["default"]), max(dts, key=lambda i: auds[i]["ch"]))
             need = min(auds[src]["ch"] or 6, 6)
+            # a Dolby track with fewer channels (e.g. stereo next to 5.1 DTS) does not count as a replacement
             if not any(auds[i]["codec"] in DOLBY_CODECS and auds[i]["ch"] >= need for i in keep):
                 dolby_src = src
     parts = []
@@ -557,6 +611,8 @@ def audio_plan(path, tracks, allow_dolby):
     return {"keep_a": keep, "keep_s": keep_s, "dolby_src": dolby_src}, "; ".join(parts)
 
 
+# 'report' mode also counts as wanting a Dolby track here, so the page can count the files; current_plan() only adds one
+# in 'add' mode.
 def audio_decide(path, atracks):
     """(audio_status, reason) for the audio step, from stored facts."""
     if not atracks:
@@ -580,6 +636,7 @@ def reclassify_all():
         rows = c.execute("select path, size, vcodec, hdr, duration, layout_ok, width, dv_profile, reason from files "
                          "where status in ('candidate','skip') and vcodec is not null").fetchall()
         for r in rows:
+            # decided by the scan, not by decide(): leave as they are
             if r["reason"] and r["reason"].startswith(("smaller than", "sample/extras", "probe failed")):
                 continue
             st, reason, est, uhd = decide(r, r["size"], r["path"])
@@ -589,6 +646,8 @@ def reclassify_all():
 
 
 # ------------------------------------------------------------------ qBittorrent
+# Small client for the qBittorrent web API. Every problem raises, so callers can treat "don't know" as "in use".
+# The Referer header is needed for qBittorrent's own cross-site check. Without QBIT_PASSWORD it does not sign in.
 class Qbit:
     def __init__(self):
         self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
@@ -619,6 +678,7 @@ class Qbit:
         return self._req(path, data)
 
 
+# The heart of the seeding protection: a torrent whose files cannot be listed is an error, not "no files". (untested)
 def torrent_files():
     """Every file path any torrent uses. Raises on any problem (callers fail closed).
     Returns an empty set when the qBittorrent check is switched off in the settings."""
@@ -638,6 +698,9 @@ def torrent_files():
     return paths
 
 
+# Removes finished torrents from qBittorrent so their files may be shrunk. Only torrents that are complete, stopped, and on
+# a tracker with a rule in seed_rules.json, once the ratio or the seeding time is reached. The files on disk always stay
+# (deleteFiles=false). (untested) With "Release finished seeds" off it only logs what it would remove.
 def release_finished_seeds():
     qb = Qbit()
     for t in qb.get("/api/v2/torrents/info"):
@@ -659,6 +722,8 @@ def release_finished_seeds():
 
 
 # ------------------------------------------------------------------ scan + report
+# Walks the libraries and brings the files table up to date: probe new and changed files, decide what to do with them,
+# mark everything a torrent uses as protected. It changes no media file. ffprobe only runs on new or changed files.
 def scan():
     start, seen, probed = time.time(), 0, 0
     try:
@@ -676,6 +741,7 @@ def scan():
         own = {r["new_path"]: r["new_size"] for r in c.execute(
             "select new_path, new_size from files where status='done' and new_path is not null")}
     min_bytes = int(S("min_size_mb")) * 1024 * 1024
+    # on_disk = every video seen in this scan; rows without a file are dropped at the end
     on_disk = set()
     for lib in CONFIG["libraries"]:
         for root, dirs, names in os.walk(lib):
@@ -693,6 +759,7 @@ def scan():
                 prev = known.get(p)
                 if prev and prev[2] == "done" and own.get(p) == st.st_size:
                     continue   # Leanarr's own finished file: keep the 'done' record (original size = the saving)
+                # same size and time as last scan = unchanged; results of an earlier attempt then stay as they are
                 same = prev and prev[0] == st.st_size and prev[1] == st.st_mtime
                 if same and prev[2] in ("done", "failed", "too-small-gain", "kept", "working") and prev[3] is not None:
                     continue
@@ -740,6 +807,8 @@ def scan():
                                   f"on conflict(path) do update set {','.join(k + '=excluded.' + k for k in cols)}",
                                   (p, *cols.values()))
                     row = c.execute("select status from files where path=?", (p,)).fetchone()
+                    # Seeding protection, both ways: queued files a torrent uses become protected, and protected files that are free
+                    # again are decided anew. Without an answer from qBittorrent everything stays protected.
                     if row and row["status"] in ("candidate", "protected"):
                         if not qbit_ok or os.path.normpath(p) in protected:
                             c.execute("update files set status='protected', reason=? where path=?",
@@ -757,11 +826,14 @@ def scan():
                         elif arow["audio_status"] == "protected":
                             audio_reclassify(c, [arow])
     with db() as c:
+        # Files that are gone lose their row; 'done' rows stay, they hold the space saved. A library that is not mounted
+        # looks the same as deleted files, so its other rows go too and are probed again later.
         for p in set(known) - on_disk:
             c.execute("delete from files where path=? and status!='done'", (p,))
     log(f"scan: {seen} video files, {probed} newly probed, {time.time() - start:.0f} s")
 
 
+# Everything the status page and /report.json show, straight from the database.
 def report_data():
     with db() as c:
         by_status = [dict(r) for r in c.execute(
@@ -803,6 +875,7 @@ def print_report():
 
 
 # ------------------------------------------------------------------ encoding helpers (shared idea with leanarr_worker.py)
+# True if the current local time is inside "HH:MM-HH:MM" (may run past midnight). An impossible time such as 24:00 raises.
 def in_window(spec):
     w = (spec or "").strip().lower()
     if w in ("always", "", "*"):
@@ -825,6 +898,7 @@ def stream_args(info, ten_bit):
     return args
 
 
+# The local 1080p/720p encode. Runs under `nice`, so everything else on the server goes first.
 def x265_cmd(src, dst, row, info):
     ten = "10" in (row["pix_fmt"] or "")
     return (["nice", "-n", CONFIG["nice"], "ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-i", src]
@@ -834,6 +908,8 @@ def x265_cmd(src, dst, row, info):
             + safe_extra(S("x265_extra")) + ["-max_muxing_queue_size", "4096", dst])
 
 
+# None if the result may replace the original, else why not: HEVC picture, same length, same number of audio and subtitle
+# tracks, and clearly smaller. "too-small-gain" is not a failure, the file just isn't worth it. (untested)
 def verify(row, out_path):
     info = ffprobe(out_path)
     v = main_video(info)
@@ -852,6 +928,8 @@ def verify(row, out_path):
     return None
 
 
+# Tells Sonarr or Radarr that a file changed, so their size and codec facts stay right. Problems are only logged: the file
+# is already in place.
 def arr_rescan(path):
     for kind, url, key, listp, cmd, idk in (
             ("sonarr", CONFIG["sonarr_url"], CONFIG["sonarr_key"], "/api/v3/series", "RescanSeries", "seriesId"),
@@ -872,6 +950,7 @@ def arr_rescan(path):
 
 
 # ------------------------------------------------------------------ bitrate floor (1080p/720p)
+# Proven: tests/test_floor.py FloorTest.test_quality_never_below_minimum and test_floor_off.
 def file_q(key, row):
     """The CQ/CRF setting for this file: the setting, minus the steps the bitrate floor added (never below FLOOR_MIN_Q)."""
     base = int(S(key))
@@ -887,6 +966,7 @@ def video_bytes(path):
     return sum(int(x) for x in p.stdout.split() if x.strip().isdigit())
 
 
+# Proven: tests/test_floor.py FloorTest.test_below_floor_asks_for_lower_cq, test_unmeasurable_result_keeps_original.
 def floor_check(row, out_path):
     """None if the encoded video keeps at least min_share of the original's video bitrate. Else (steps, text):
     how many CQ/CRF steps lower the next try should be (0 = can't go lower: keep the original), and why.
@@ -910,6 +990,9 @@ def floor_check(row, out_path):
 
 
 # ------------------------------------------------------------------ job steps (used by local + remote workers)
+# Runs right before a job starts, because the last scan can be hours old. The file must be unchanged, not brand new (it may
+# still be copied or imported) and not used by a torrent; if qBittorrent does not answer it counts as used. (untested)
+# Ignored groups are proven: tests/test_ignore_groups.py IgnoreGroupsTest.test_requeued_job_is_not_started.
 def precheck(row):
     """None if the file may be encoded now, else the reason not to."""
     group = ignored_group(row["path"])   # again here: a requeued job skips decide()
@@ -931,6 +1014,8 @@ def precheck(row):
     return None
 
 
+# Proven: tests/test_audit_20261209.py NoClobberPublish.test_new_file_with_the_target_name_is_never_overwritten and
+# NoClobberPublish.test_same_name_still_replaces_the_original.
 def publish(part, final, overwrite):
     """Move the finished .part to its library name. overwrite=True replaces the original (same name). Otherwise
     (e.g. .mp4 -> .mkv) a file that took that name in the meantime (a Sonarr upgrade, a new download) is never
@@ -953,13 +1038,18 @@ def publish(part, final, overwrite):
     return None
 
 
+# The last step of every shrink, local or remote. The seeding check, the "original unchanged" check and the ignored
+# groups run twice: before the copy into the library (cheap way out) and right before the replace (the copy takes minutes).
 def finalize(row, tmp, t0, who):
-    """Verify the encoded file, check protection again, replace the original safely."""
+    """Verify the encoded file `tmp`, check protection again, replace the original safely. `who` = the worker's name.
+    Returns a result text (see record_result). `tmp` is always removed. The original is only replaced or removed at
+    the very end, after every check has passed."""
     src = row["path"]
     try:
         group = ignored_group(src)   # the group was added to the list while this job ran
         if group:
             return f"skip: release group {group} is ignored"
+        # 1. is the result good enough
         problem = verify(row, tmp)
         if problem:
             return problem if problem.startswith("too-small-gain") else f"failed: verify: {problem}"
@@ -970,6 +1060,7 @@ def finalize(row, tmp, t0, who):
                 return f"kept: {why} even at the highest quality allowed (original stays)"
             os.remove(tmp)   # before the requeue: the next attempt may upload to the same name
             with db() as c:   # only if this worker still holds the job (a lease that ran out may have been re-claimed)
+                # Proven: tests/test_floor.py FloorTest.test_late_result_never_requeues_a_reclaimed_job
                 n = c.execute("update files set status='candidate', q_drop=coalesce(q_drop,0)+?, worker=null, "
                               "lease_until=null where path=? and status='working' and coalesce(worker,'')=?",
                               (steps, src, who)).rowcount
@@ -983,6 +1074,7 @@ def finalize(row, tmp, t0, who):
             return f"protected: qBittorrent check failed before replace ({e})"
         if os.stat(src).st_mtime != row["mtime"]:
             return "skip: original changed during the encode"
+        # 2. write it next to the original under a hidden name, so the last step is a rename on the same disk
         final = os.path.splitext(src)[0] + ".mkv"
         if final != src and os.path.exists(final):
             return f"failed: {os.path.basename(final)} already exists"
@@ -1009,6 +1101,7 @@ def finalize(row, tmp, t0, who):
             if os.path.getsize(part) != os.path.getsize(tmp):
                 os.remove(part)
                 return "failed: copy to library incomplete"
+        # 3. last checks. Ignored groups are proven: tests/test_ignore_groups.py IgnoreGroupsTest.test_running_job_does_not_replace
         # the copy above takes minutes: check seeding and the original once more, right before the replace
         try:
             if os.path.normpath(src) in torrent_files():
@@ -1024,6 +1117,7 @@ def finalize(row, tmp, t0, who):
         if group:
             os.remove(part)
             return f"skip: release group {group} is ignored"
+        # 4. replace, record, tell Sonarr/Radarr
         problem = publish(part, final, overwrite=(final == src))
         if problem:
             return problem
@@ -1043,6 +1137,10 @@ def finalize(row, tmp, t0, who):
             os.remove(tmp)
 
 
+# Stores a result text in the files table. The first word decides the status:
+# "done" (finalize() already stored it), "retry: " (already back in the queue), "protected", "too-small-gain", "kept", "skip",
+# anything else = failed. Only 'candidate' files are tried again. Protected files come back through the scan, skipped ones
+# when settings are saved (reclassify_all), and failed, kept and too-small-gain ones only when the file itself changes.
 def record_result(row, result, who):
     if result == "done":
         return
@@ -1063,6 +1161,8 @@ def library_order():
     return [x.strip().rstrip("/") for x in str(S("library_order")).split(",") if x.strip().rstrip("/") in libs]
 
 
+# Proven: tests/test_queue.py QueueOrderTest.test_movies_first and test_4k_queue_unchanged.
+# A file the audio step is rewriting is never handed out.
 def next_candidate(uhd=0):
     """Best next shrink job: libraries in 'Library order' first, then biggest saving. 4K jobs (uhd=1) only go to the
     4K worker on this server, never to the others."""
@@ -1075,6 +1175,8 @@ def next_candidate(uhd=0):
                          (uhd, *[lib + "/" for lib in order])).fetchone()
 
 
+# Shrinks 1080p/720p files on this server, one at a time, forever (once=True: until the queue is empty).
+# A job cut off by a restart stays 'working' until its 48 h lease runs out; the scan then puts it back.
 def local_worker(once=False):
     while True:
         ok = S("mode") == "shrink" and S_bool("local_worker") and (once or in_window(S("window")))
@@ -1180,7 +1282,8 @@ def current_plan(path, info):
 
 
 def tidy_file(row):
-    """One file: write the new MKV next to the original, verify, re-check seeding, replace. Returns a result text."""
+    """One file: write the new MKV next to the original, verify, re-check seeding, replace. Returns a result text.
+    An unfinished .part is always removed."""
     src = row["path"]
     why = precheck(row)
     if why:
@@ -1227,6 +1330,7 @@ def tidy_file(row):
             os.remove(part)
 
 
+# Runs the audio step on one file at a time, forever.
 def audio_worker():
     with db() as c:   # a job that was running when Leanarr stopped goes back into the queue
         c.execute("update files set audio_status='candidate' where audio_status='working'")
@@ -1259,6 +1363,7 @@ def audio_worker():
 
 
 # ------------------------------------------------------------------ 4K mode (x265 on this server, quality-checked)
+# --- Small helpers ---
 def run(cmd, timeout=None):
     """Run a command, raise with the end of its error output if it fails."""
     p = run_child(cmd, capture_output=True, text=True, timeout=timeout)
@@ -1268,6 +1373,7 @@ def run(cmd, timeout=None):
     return p
 
 
+# "24000/1001" or "24" -> a number. ffprobe writes frame rates and HDR values as fractions.
 def frac(x):
     n, d = str(x).split("/") if "/" in str(x) else (x, 1)
     return float(n) / float(d)
@@ -1315,6 +1421,8 @@ def uhd_video_args(crf, plan):
             "-dolbyvision", "0", "-pix_fmt", "yuv420p10le", "-fps_mode", "passthrough"]
 
 
+# Two ffmpeg processes decode the original and the encode into named pipes and vmaf reads both: hours of raw 4K picture
+# never have to be stored.
 def vmaf_score(src, t, length, dist, dist_t, work, tag):
     """VMAF (4K model) of `dist` against the source over [t, t+length]: (mean, min, frames)."""
     d = os.path.join(work, f"vmaf-{tag}")
@@ -1348,6 +1456,7 @@ def vmaf_score(src, t, length, dist, dist_t, work, tag):
     return pooled["mean"], pooled["min"], len(res.get("frames") or [])
 
 
+# Start times (seconds) of the test clips, kept inside the film.
 def sample_points(duration, fractions, length):
     return [max(0.0, min(duration - length - 1, duration * f)) for f in fractions]
 
@@ -1427,6 +1536,7 @@ def uhd_floor_mbps(size, nonvideo, duration):
     return round(max(0, size - nonvideo) * 8 / max(duration, 1) / 1e6 * float(S("uhd_min_share")), 2)
 
 
+# (untested)
 def uhd_floor_problem(row, video):
     """Server-side guard (does not trust the worker): the encoded picture must not be under the bitrate floor
     (10% slack: the samples only estimate the whole film). Returns a 'kept: ...' reason or None."""
@@ -1443,6 +1553,7 @@ def uhd_desc(plan):
     return f"{plan['hdr'] or 'SDR'}{' P' + str(plan['dv_profile']) if plan['dv_profile'] else ''}"
 
 
+# Fails rather than hand over a file that lost its HDR or Dolby Vision data; the original then stays. (untested)
 def uhd_assemble(row, video, work):
     """Light server part after the encode: the encoded picture (`video`, a video-only MKV) + Dolby Vision data
     (taken from the original) + every other track of the original -> one MKV. Returns (path, None) or (None, reason)."""
@@ -1496,7 +1607,9 @@ def uhd_assemble(row, video, work):
 
 
 def uhd_encode(row):
-    """One 4K file on this server: pick the CRF on samples, encode, check quality again, assemble, safe replace."""
+    """One 4K file on this server: pick the CRF on samples, encode, check quality again, assemble, safe replace.
+    Returns a result text (see record_result). The encoded picture and the assembled file are always removed; after an
+    error a test sample can stay in the work folder (the next try of the same file overwrites it)."""
     src = row["path"]
     plan, why = uhd_prepare(row)
     if why:
@@ -1560,6 +1673,7 @@ def uhd_finish_remote(row, video, who, vmaf_note):
                 os.remove(x)
 
 
+# 4K jobs on this server, one at a time, forever. A lease of 14 days: one film can take more than a day.
 def uhd_worker():
     with db() as c:   # a 4K job that was running when Leanarr stopped goes back into the queue
         c.execute("update files set status='candidate', worker=null, lease_until=null where status='working' and worker='4K'")
@@ -1583,6 +1697,7 @@ def uhd_worker():
         record_result(row, result, "4K")
 
 
+# Files that fail the checks get their result stored and the next one is tried, at most 25 per request.
 def claim_uhd(worker_name):
     """Give a 4K worker PC the next 4K job with its encode settings, or None."""
     if S("uhd_mode") != "shrink":
@@ -1611,6 +1726,7 @@ def claim_uhd(worker_name):
 
 
 # ------------------------------------------------------------------ remote worker API
+# Remembers a worker for the "Workers" list on the status page.
 def worker_seen(name, kind, version, addr, note):
     with db() as c:
         c.execute("insert into workers(name, kind, version, addr, last_seen, note) values (?,?,?,?,?,?) "
@@ -1661,6 +1777,8 @@ def claim(worker_name, kind, version=""):
     return None, "nothing eligible right now"
 
 
+# The file behind a job number, only while that job is running. So the worker API can only read or replace files that were
+# handed out, never a file the caller names. (untested)
 def job_row(job_id):
     with db() as c:
         return c.execute("select rowid as id, * from files where rowid=? and status='working'", (job_id,)).fetchone()
@@ -1688,6 +1806,7 @@ TOUCH_ICON_PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAIAAACyr5FlA
 LOGO_IMG = "<img src='/logo.svg' alt='' width='36' height='36' class='logo'>"
 
 
+# The common page frame. title and body go in as they are: callers escape every value first.
 def page(title, body, nav=True):
     links = ""
     if nav:
@@ -1701,6 +1820,8 @@ def page(title, body, nav=True):
             f"<p class='mut'>Leanarr {VERSION} by H0m3Lab{links}</p></main></body></html>")
 
 
+# --- Pages ---
+# They only read. File names, worker names, reasons and log lines come from outside and go through html.escape. (untested)
 def status_page():
     d = report_data()
     st = {s["status"]: s for s in d["by_status"]}
@@ -1755,6 +1876,7 @@ def status_page():
     return page("Leanarr", body)
 
 
+# One form row per entry in SETTINGS. A checkbox sends nothing when it is off, so a hidden 'false' goes with it.
 def settings_page(msg=""):
     rows = []
     for key, (default, kind, label, help_) in SETTINGS.items():
@@ -1774,6 +1896,8 @@ def settings_page(msg=""):
                                      f"<p><button type='submit'>Save</button></p></form>{worker}")
 
 
+# With an https LEANARR_WORKER_URL the command uses that address; without it the page warns about plain http.
+# Proven: tests/test_audit_20261209.py SetupPage.test_https_worker_url_used_and_plain_http_needs_allow_http.
 def worker_setup_page(host):
     """Step-by-step page to open on the GPU PC: one command to copy into an admin terminal."""
     plain_http = not CONFIG["worker_url"].startswith("https://")
@@ -1841,6 +1965,8 @@ Remove-Item C:\\LeanarrWorker -Recurse -Force</code></p></details>
     return page("Add a GPU worker", body)
 
 
+# Checks and stores the posted settings one by one: a bad value is skipped and named in the answer, the good ones are saved.
+# Then every known file is decided again with the new settings. Returns the text shown on the page.
 def save_settings(form):
     errors = []
     with db() as c:
@@ -1895,7 +2021,7 @@ def save_settings(form):
 # ------------------------------------------------------------------ web login
 # 0.8.0: with no LEANARR_UI_PASSWORD, the first person to open the page creates the admin login (user + password);
 # everyone after that gets a sign-in page. The password is kept only as a PBKDF2 hash; a signed cookie keeps you
-# signed in. `leanarr.py --reset-login` clears it, so the next visitor creates a new one. Outside the login on
+# signed in (30 days). `leanarr.py --reset-login` clears it, so the next visitor creates a new one. Outside the login on
 # purpose: /health (monitoring), /version + /download/* (workers, nothing secret) and /api/worker/* (worker token).
 
 PBKDF2_ITER = 600_000
@@ -1908,6 +2034,7 @@ FAILS_LOCK = threading.Lock()
 MAX_FAILS, FAIL_WINDOW = 10, 900
 
 
+# Slow on purpose (PBKDF2), with a random salt. Proven: tests/test_login.py LoginTest.test_password_is_hashed.
 def hash_pw(pw, salt=None, iterations=PBKDF2_ITER):
     salt = salt if salt is not None else secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, iterations)
@@ -1931,6 +2058,7 @@ def get_login():
     return tuple(r) if r else None
 
 
+# Proven: tests/test_login.py LoginTest.test_first_one_wins.
 def create_login(user, pw):
     """Save the first login and return its session key, or None if someone already set one (first one wins)."""
     key = secrets.token_hex(32)
@@ -1942,6 +2070,7 @@ def create_login(user, pw):
         return None
 
 
+# Proven: tests/test_login.py LoginTest.test_sign_out_ends_every_session.
 def end_all_sessions():
     """New session key: every signed-in browser (and any copied cookie) has to sign in again."""
     with db() as c:
@@ -1953,12 +2082,15 @@ def reset_login():
         c.execute("delete from login")
 
 
+# The cookie value: user, end time and a signature. Nothing is stored on the server, so only a new session key ends a
+# session early.
 def make_session(user, key, days=SESSION_DAYS):
     msg = f"{user}|{int(time.time()) + days * 86400}"
     sig = hmac.new(bytes.fromhex(key), msg.encode(), hashlib.sha256).hexdigest()
     return base64.urlsafe_b64encode(f"{msg}|{sig}".encode()).decode()
 
 
+# Proven: tests/test_login.py LoginTest.test_session_helpers.
 def session_ok(value, login):
     """True if the cookie was signed with the current login's key, is for its user and has not expired."""
     if not value or not login:
@@ -1971,6 +2103,8 @@ def session_ok(value, login):
         return False
 
 
+# Slows down password guessing.
+# Proven: tests/test_login.py LoginTest.test_attempt_limit and test_attempt_limit_is_atomic.
 def take_attempt(addr):
     """Check the limit and count this sign-in attempt in one step (under the lock, before the password check), so
     parallel attempts cannot pass the limit. False = over the limit. A successful sign-in clears the count.
@@ -2010,11 +2144,20 @@ def login_page(msg=""):
         "<button>Sign in</button></form></div>"), nav=False)
 
 
+# --- Web server: every request comes through here ---
+# Who may call what:
+#   /setup, /login, /logout              anyone (first login, sign in; sign out needs a valid session to do anything)
+#   /, /settings, /worker-setup, /report.json   signed-in browser (ui_ok); saving settings also needs same_origin
+#   /logo.svg, /apple-touch-icon.png, /health, /version, /download/*   anyone, nothing secret in them
+#   /api/worker/*                        the worker token (authed)
+# Proven: tests/test_login.py LoginTest.test_open_routes_stay_open, test_first_run_sends_everyone_to_setup and
+# test_session_cookie_and_flags.
 class Web(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # a client that stops sending mid-request cannot hold a thread forever (long enough for a slow worker upload)
     timeout = 120
 
+    # Python's own line per request is switched off; what matters goes through log().
     def log_message(self, *a):
         pass
 
@@ -2029,6 +2172,8 @@ class Web(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    # Worker API: the token in X-Leanarr-Token, compared in constant time. No LEANARR_WORKER_TOKEN set = the API is closed.
+    # Without the token: 403. Proven: tests/test_login.py LoginTest.test_open_routes_stay_open.
     def authed(self):
         tok = CONFIG["worker_token"]
         if not tok or not hmac.compare_digest(self.headers.get("X-Leanarr-Token", "").encode(), tok.encode()):
@@ -2036,6 +2181,7 @@ class Web(BaseHTTPRequestHandler):
             return False
         return True
 
+    # Used only while no login exists yet. Proven: tests/test_login.py LoginTest.test_setup_refuses_unknown_host_name.
     def host_ok(self):
         """Answer only under an IP address or a known name, so a DNS-rebinding web page (its own name pointing
         at this server) can neither use the page nor claim the first login."""
@@ -2074,11 +2220,14 @@ class Web(BaseHTTPRequestHandler):
             return "https"
         return "http"
 
+    # HttpOnly: scripts cannot read it. SameSite=Strict: other sites cannot use it.
+    # Proven: tests/test_login.py LoginTest.test_session_cookie_and_flags.
     def session_cookie(self, value, max_age):
         # Secure when the page came through a trusted https reverse proxy (the browser then never sends it over http)
         secure = "; Secure" if self.scheme() == "https" else ""
         return f"{COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
 
+    # Proven: tests/test_login.py LoginTest.test_oversized_form_refused.
     def read_form(self):
         """The posted form, or None (after answering 413 and closing the connection) if it is not 0-64 KB:
         a cut-off form could save a wrong value."""
@@ -2139,6 +2288,7 @@ class Web(BaseHTTPRequestHandler):
         self.end_headers()
         return False
 
+    # GET /setup and /login: shows whichever of the two fits the current state.
     def login_get(self):
         if CONFIG["ui_password"]:
             return self.redirect("/")
@@ -2151,6 +2301,7 @@ class Web(BaseHTTPRequestHandler):
             return self.send(200, setup_page(), "text/html; charset=utf-8") if self.host_ok() else None
         return self.send(200, login_page(), "text/html; charset=utf-8")
 
+    # POST /setup, /login and /logout. Sign-out changes the session key, so it ends the session on every device.
     def login_post(self):
         if CONFIG["ui_password"]:
             return self.redirect("/")
@@ -2190,6 +2341,7 @@ class Web(BaseHTTPRequestHandler):
         if not take_attempt(addr):
             return self.send(429, login_page("Too many failed sign-ins. Wait 15 minutes."), html_page)
         user, pw = field("user").strip(), field("pw")
+        # both parts are always checked (&, not and), so the answer time does not tell whether the user name exists
         if hmac.compare_digest(user.encode(), login[0].encode()) & check_pw(pw, login[1]):
             with FAILS_LOCK:
                 FAILS.pop(addr, None)
@@ -2198,11 +2350,14 @@ class Web(BaseHTTPRequestHandler):
         return self.send(200, login_page("Wrong user name or password."), html_page)
 
     def same_origin(self):
-        """Refuse form posts that come from another site."""
+        """Refuse form posts that come from another site (or say nothing about where they come from).
+        Proven: tests/test_audit_20261209.py ForwardedProto.test_origin_must_match_the_scheme and
+        tests/test_login.py LoginTest.test_settings_post_needs_login_and_same_origin."""
         src = self.headers.get("Origin") or self.headers.get("Referer") or ""
         u = urllib.parse.urlsplit(src)
         return bool(src) and u.netloc == self.headers.get("Host", "") and u.scheme == self.scheme()
 
+    # Body of a worker request. Only called after authed(), so the size is not limited.
     def read_json(self):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}")
@@ -2231,7 +2386,9 @@ class Web(BaseHTTPRequestHandler):
         if self.path == "/version":   # workers update to this release from worker_source (HTTPS), never from here
             return self.send(200, VERSION)
         if self.path in ("/download/leanarr_worker.py", "/download/Setup-LeanarrWorker.ps1"):
-            # remote workers fetch (and update) themselves here; the Windows installer too
+            # Copies of the worker program and installer, for setting up a worker by hand. The Windows installer and its
+            # updates do not use these: they come from worker_source over HTTPS. The two names are fixed, so the
+            # address can never name another file.
             name = self.path.rsplit("/", 1)[1]
             with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), "rb") as f:
                 ctype = "text/x-python" if name.endswith(".py") else "application/octet-stream"
@@ -2248,6 +2405,7 @@ class Web(BaseHTTPRequestHandler):
             row = job_row(int(m.group(1)))
             if not row:
                 return self.send(404, "no such job")
+            # GET /api/worker/source/<id>: the original file of a running job
             size = os.path.getsize(row["path"])
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -2273,6 +2431,7 @@ class Web(BaseHTTPRequestHandler):
             return self.send(200, settings_page(save_settings(form)), "text/html; charset=utf-8")
         if not self.authed():
             return
+        # POST /api/worker/claim: the next job as JSON, or 204 when there is none
         if self.path == "/api/worker/claim":
             body = self.read_json()
             name, kind = str(body.get("name") or "remote")[:40], str(body.get("kind") or "nvenc")
@@ -2288,6 +2447,7 @@ class Web(BaseHTTPRequestHandler):
                     c.execute("update files set status='candidate', worker=null, lease_until=null "
                               "where rowid=? and status='working'", (job["id"],))
                 log(f"REQUEUED (worker {name} hung up before it got the job): {job['name']}")
+        # POST /api/worker/fail/<id>: the worker gave up. Transfer problems go back in the queue, the rest is a failure.
         m = re.fullmatch(r"/api/worker/fail/(\d+)", self.path)
         if m:
             body = self.read_json()
@@ -2331,6 +2491,9 @@ class Web(BaseHTTPRequestHandler):
             return self.send(200, "ok")
         self.send(404, "not found")
 
+    # PUT /api/worker/result/<id>: the worker's encoded file. The answer comes after all checks and the replace, which can take
+    # minutes. The upload is matched by job number only, so a late one counts as the current holder's; the checks in finalize()
+    # are the same for everyone.
     def do_PUT(self):
         m = re.fullmatch(r"/api/worker/result/(\d+)", self.path)
         if not m or not self.authed():
@@ -2367,6 +2530,8 @@ class Web(BaseHTTPRequestHandler):
 
 
 # ------------------------------------------------------------------ main
+# Starts the background threads and then scans every LEANARR_SCAN_HOURS (after an error: again in 5 minutes).
+# --scan, --once and --reset-login do one thing and exit.
 def main():
     ap = argparse.ArgumentParser(description="Leanarr - seed-aware library shrinker")
     ap.add_argument("--scan", action="store_true", help="scan once, print the report, exit")

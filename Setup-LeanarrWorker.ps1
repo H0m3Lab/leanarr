@@ -1,20 +1,22 @@
 <#
 .SYNOPSIS
-  Installs the Leanarr remote worker on a Windows PC with an NVIDIA GPU (by H0m3Lab).
+  Installs the Leanarr remote worker on a Windows PC (by H0m3Lab): GPU worker, CPU worker or 4K worker (-Kind).
 
 .DESCRIPTION
   Run once in an ELEVATED PowerShell (Run as administrator):
-      powershell -ExecutionPolicy Bypass -File .\Setup-LeanarrWorker.ps1 -Token <worker token>
+      powershell -ExecutionPolicy Bypass -File .\Setup-LeanarrWorker.ps1 -Server <https address> -Token <worker token>
+  The /worker-setup page of the Leanarr server shows the full command.
 
   What it does:
-    1. Checks for an NVIDIA GPU (nvidia-smi).
+    1. Checks for an NVIDIA GPU (nvidia-smi); GPU worker only.
     2. Installs Python 3.12 with winget if it's missing.
-    3. Downloads ffmpeg (gyan.dev "release essentials" build, has NVENC) and checks its SHA-256.
+    3. Downloads ffmpeg (gyan.dev "release essentials" build, has NVENC; 4K worker: BtbN build, has libvmaf) and checks
+       its SHA-256.
     4. Downloads the worker program of the server's version from GitHub (HTTPS) and tests that ffmpeg can use NVENC.
     5. Creates the scheduled task "Leanarr Worker": runs as LOCAL SERVICE (a low-rights Windows account, not an
        administrator) at startup (no login needed) and restarts if it stops. At each start it asks the server which
-       version it runs and, if that differs, fetches exactly that release from GitHub (HTTPS). The Leanarr server
-       speaks plain HTTP, so it may only name a version number; it never supplies code.
+       version it runs and, if that is newer, fetches exactly that release from GitHub (HTTPS). The connection to the
+       Leanarr server may be plain HTTP, so it may only name a version number; it never supplies code.
 
   Everything lives in C:\LeanarrWorker (log: C:\LeanarrWorker\logs\worker.log). The worker can write only to
   app\ (its own program, for updates), work*\ and logs\; ffmpeg and the runner (which holds the key) are read-only
@@ -22,6 +24,9 @@
   The worker only talks to the Leanarr server: it downloads one video at a time, encodes it on the
   GPU and uploads the result. It never touches the media library or any network share.
   When jobs run is set on the Leanarr settings page ("Remote worker hours").
+
+  Not trusted: the server's version answer, the parameters (they end up in a script file) and an install folder that
+  was there before. This script has no automated tests: its safety checks are (untested).
 
   Remove:  Unregister-ScheduledTask -TaskName "Leanarr Worker" -Confirm:$false ; Remove-Item C:\LeanarrWorker -Recurse
 #>
@@ -33,6 +38,8 @@ param(
     [string]$Source  = 'https://raw.githubusercontent.com/H0m3Lab/leanarr',  # where the worker program comes from
     [switch]$AllowHttp   # accept a plain http:// server: the worker key and the videos then cross the network unencrypted
 )
+# --- Check the parameters before anything is changed ---
+# Any PowerShell error stops the script, so a half-finished step is never built upon.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $InstallerVersion = '0.9.5'   # = VERSION in leanarr.py / leanarr_worker.py (the server serves the installer of its own tag)
@@ -49,6 +56,7 @@ if ($Server -match '^http://') {
     Write-Warning 'Plain http:// server: the worker key and the videos cross the network unencrypted (-AllowHttp).'
     $httpArg = @('--allow-http')
 }
+# these values are written into the runner script below: a quote or $ could add commands to it
 foreach ($v in @($Server, $Source, $Token, $Dir)) {
     if ($v -match "['`"``$]") { throw "Quotes, backticks and `$ are not allowed in -Server, -Source, -Token or -Dir." }
 }
@@ -57,6 +65,7 @@ if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
         [Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Please run this in PowerShell opened with "Run as administrator".'
 }
+# --- Folder and rights ---
 # a 4K worker runs next to a GPU worker on the same PC: own task, work folder, log and name
 $sfx      = if ($Kind -eq 'uhd') { '-4k' } else { '' }
 $TaskName = if ($Kind -eq 'uhd') { 'Leanarr 4K Worker' } else { 'Leanarr Worker' }
@@ -128,6 +137,7 @@ if ($Kind -eq 'uhd') {
     if ($free -lt 150) { Write-Warning 'Less than 150 GB free: big 4K remuxes will be refused until there is more room.' }
 }
 
+# --- Tools: GPU driver, Python, ffmpeg ---
 # 1. GPU
 if ($Kind -eq 'nvenc') {
     $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
@@ -156,6 +166,8 @@ if (-not $python) {
 }
 Write-Host "Python: $python"
 
+# The checksum comes from the same site as the file: it catches a broken download, not a hacked site.
+# An ffmpeg that is already there (in a folder this script trusts) is kept, not updated.
 # 3. ffmpeg (verified download)
 $ffmpeg = "$Dir\ffmpeg\bin\ffmpeg.exe"
 if ($Kind -eq 'uhd') {
@@ -198,6 +210,7 @@ if ($Kind -eq 'nvenc' -and -not ((& $ffmpeg -hide_banner -encoders) -match 'hevc
     throw 'This ffmpeg build has no hevc_nvenc encoder.'
 }
 
+# --- Worker program ---
 # 4. worker program: the release on GitHub (HTTPS) that matches the server's version, + a real NVENC test
 #    The server (plain HTTP) only names the version; a reply that is not a plain version number is refused.
 try { $ver = ([string](Invoke-RestMethod "$Server/version" -TimeoutSec 15)).Trim() } catch { $ver = '' }
@@ -231,6 +244,7 @@ if ($Kind -eq 'nvenc') {
     Write-Host 'NVENC test encode: OK'
 }
 
+# --- Runner and scheduled task ---
 # 5. runner + scheduled task (LOCAL SERVICE)
 Copy-Item "$Dir\leanarr_worker.py" "$Dir\app\leanarr_worker.py" -Force
 $runner = @'
@@ -257,6 +271,7 @@ $env:LEANARR_WORKER_TOKEN = '__TOKEN__'
 & '__PYTHON__' $py --server '__SERVER__' __HTTPARG__--kind '__KIND__' --name '__NAME__' `
     --ffmpeg '__FFMPEG__' --work-dir '__WORK__' --log-file '__LOG__'
 '@
+# fill in the placeholders; a single quote in a value is doubled so it stays inside its quotes
 foreach ($kv in @{ '__DIR__' = $Dir; '__SERVER__' = $Server; '__SOURCE__' = $Source; '__PYTHON__' = $python;
                    '__TOKEN__' = $Token; '__KIND__' = $Kind; '__NAME__' = $Name; '__FFMPEG__' = $ffmpeg;
                    '__WORK__' = $Work; '__LOG__' = $LogFile }.GetEnumerator()) {
@@ -273,6 +288,7 @@ foreach ($f in @("$Dir\run$sfx.ps1", "$Dir\app\leanarr_worker.py", $ffmpeg)) {
     if (-not $ok) { throw "LOCAL SERVICE cannot read $f; the worker would not start." }
 }
 
+# starts with Windows, no login needed; restarts 5 minutes after a failure; no time limit (encodes take hours)
 $action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Dir\run$sfx.ps1`""
 $trigger  = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
@@ -280,6 +296,7 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\LOCAL SERVICE' -LogonType ServiceAccount -RunLevel Limited
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName
+# give the worker a moment to start, so its first log lines can be shown
 Start-Sleep 8
 Write-Host ''
 Write-Host "$TaskName installed and started." -ForegroundColor Green

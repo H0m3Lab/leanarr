@@ -12,14 +12,19 @@ The server then verifies it and, only if everything checks out, swaps it into th
     LEANARR_WORKER_TOKEN=TOKEN python leanarr_worker.py --server https://YOUR-LEANARR-HOST --kind nvenc
 Options: --name (default: computer name), --work-dir, --ffmpeg/--ffprobe (paths),
          --once (one job, then exit), --poll (seconds between empty polls, default 300).
+Reads and writes: only its own work folder (source, result and samples of the current job) and the --log-file.
+Runs: ffmpeg. Started by hand or, on Windows, by the scheduled task that Setup-LeanarrWorker.ps1 creates.
+Not trusted: the server's answers (every job is checked before use, see job_problem) and the video files.
 Only the Python standard library + ffmpeg are needed (Windows: an ffmpeg build with NVENC,
 e.g. the gyan.dev "full" build).
 """
 import argparse, http.client, json, math, os, platform, re, shlex, shutil, ssl, subprocess, sys, tempfile, time, urllib.parse
 
 
-# Child processes (ffmpeg, ffprobe, mkvmerge, vmaf, dovi_tool) parse untrusted media files: they get only what they
-# need to run, never the app's keys and passwords (2026-12-09 audit).
+# --- Child processes ---
+# ffmpeg parses untrusted media files: it gets only what it needs to run, never the worker key.
+# Proven: tests/test_audit_20261209.py ChildEnvironment.test_children_never_get_the_keys and
+# test_every_child_process_goes_through_child_env.
 CHILD_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "TZ", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR",
                   "SYSTEMDRIVE", "PATHEXT", "COMSPEC", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "USERPROFILE",
                   "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES",
@@ -40,9 +45,12 @@ def popen_child(cmd, **kw):
 VERSION = "0.9.5"
 
 
+# --- Log and server connection ---
+# Set by --log-file; None = only print.
 LOG_FILE = None
 
 
+# Prints and, with --log-file, also writes to the file. A full or locked disk never stops a job.
 def log(msg):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
     print(line, flush=True)
@@ -56,6 +64,8 @@ def log(msg):
             pass
 
 
+# Proven: tests/test_audit_20261209.py WorkerTransport.test_plain_http_refused_unless_allowed and
+# test_https_is_used_and_certificate_checked.
 class Server:
     """The Leanarr server. https:// is checked against the system's trusted certificates. Plain http:// sends the
     worker key and the videos readable by anyone on the network, so it needs allow_http (--allow-http) unless the
@@ -79,6 +89,7 @@ class Server:
             return http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self.ssl)
         return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
 
+    # One small JSON request. Returns (HTTP status, answer); an HTTP error raises.
     def call(self, method, path, body=None, timeout=60):
         c = self.conn(timeout)
         data = json.dumps(body).encode() if body is not None else None
@@ -93,6 +104,7 @@ class Server:
         except ValueError:   # plain-text answers ("ok") from the progress/report/fail endpoints
             return r.status, text.decode(errors="replace")
 
+    # Saves the job's source file to `dest`. A cut-off transfer raises, so half a film is never encoded.
     def download(self, job_id, dest):
         c = self.conn(timeout=600)
         c.request("GET", f"/api/worker/source/{job_id}", headers={"X-Leanarr-Token": self.token})
@@ -112,6 +124,7 @@ class Server:
         if expected and got != expected:
             raise RuntimeError(f"download incomplete ({got} of {expected} bytes)")
 
+    # Sends the result and returns the server's verdict. An HTTP error is returned, not raised.
     def upload(self, job_id, path, timeout=3600, headers=None):
         size = os.path.getsize(path)
         c = self.conn(timeout=timeout)  # the server verifies + copies into the library before answering
@@ -134,16 +147,18 @@ class Server:
         return r.status, (json.loads(text) if text else {})
 
 
+# --- Checks on what the server sends ---
 # Encoder options the "extra options" settings may use. Each takes exactly one value. Anything else (inputs,
 # outputs, filters, -attach, -dump_attachment, ...) is refused, so a setting can never read or write other files.
 # Copy of the server's list in leanarr.py: checked again here so a wrong or forged server answer cannot add other
-# ffmpeg options.
+# ffmpeg options. (untested: only the x265 file options below have tests)
 EXTRA_OPTIONS = {
     "-tune", "-rc", "-b:v", "-maxrate", "-minrate", "-bufsize", "-spatial-aq", "-temporal-aq", "-aq-strength",
     "-rc-lookahead", "-bf", "-b_ref_mode", "-refs", "-g", "-keyint_min", "-multipass", "-qmin", "-qmax",
     "-nonref_p", "-weighted_pred", "-profile:v", "-level", "-tier", "-x265-params",
 }
 # x265-params keys that name files; refused along with any value containing a path character
+# Proven: tests/test_audit_20261209.py X265FileOptions.test_every_copy_refuses_file_options
 X265_FILE_KEYS = ("csv", "analysis", "qpfile", "zonefile", "scaling-list", "lambda-file", "recon", "dolby-vision-rpu",
                   "dhdr10-info", "film-grain", "aom-film-grain", "stats", "abr-ladder", "nalu-file")
 
@@ -194,8 +209,9 @@ def x265_params_problem(text):
 
 
 def job_problem(job):
-    """None if a job from the server is safe to run, else why not. The server speaks plain HTTP, so a forged answer
-    must not be able to name files (the job id and the name's extension go into paths) or add encoder options."""
+    """None if a job from the server is safe to run, else why not. The connection may be plain HTTP, so a forged
+    answer must not be able to name files (the job id and the name's extension go into paths) or add encoder options.
+    (untested, apart from the x265 file options)"""
     if not isinstance(job, dict) or not re.fullmatch(r"\d{1,12}", str(job.get("id", ""))):
         return "job id is not a number"
     if not isinstance(job.get("name"), str) or not isinstance(job.get("size"), (int, float)):
@@ -222,12 +238,14 @@ def job_problem(job):
     return None
 
 
+# The name comes from the server and the extension goes into a local path. (untested)
 def safe_ext(name):
     """The file's extension if it is a plain one (.mkv, .mp4, ...), else .mkv."""
     ext = os.path.splitext(name)[1]
     return ext if re.fullmatch(r"\.[A-Za-z0-9]{1,5}", ext) else ".mkv"
 
 
+# The extra options as a list. Unlike the server (which drops bad ones), the worker refuses the whole job.
 def worker_extra(text):
     problem = extra_problem(text)
     if problem:
@@ -235,6 +253,7 @@ def worker_extra(text):
     return shlex.split(text or "")
 
 
+# The ffmpeg command for a 1080p/720p job: first video track re-encoded, everything else copied.
 def build_cmd(ffmpeg, src, dst, job, kind):
     ten = "10" in (job.get("pix_fmt") or "")
     cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
@@ -257,6 +276,8 @@ def build_cmd(ffmpeg, src, dst, job, kind):
     return cmd + ["-max_muxing_queue_size", "4096", dst]
 
 
+# One 1080p/720p job: download, encode, upload. A problem is reported to the server, which decides whether to try again.
+# Both local files are always removed.
 def run_job(srv, job, args):
     jid = job["id"]
     ext = safe_ext(job["name"])
@@ -308,6 +329,7 @@ def keep_awake(on):
         ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
 
 
+# Runs ffmpeg at low priority; raises with the end of its error output if it fails.
 def ff(args, cmd, timeout=None, cwd=None):
     p = run_child([args.ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error"] + cmd, capture_output=True,
                        text=True, timeout=timeout, cwd=cwd, **low_priority())
@@ -361,6 +383,7 @@ def vmaf(args, src, t, length, dist, dist_t, tag):
     return pooled["mean"], pooled["min"], len(res.get("frames") or [])
 
 
+# Stops the program at start if this ffmpeg cannot do the 4K job, instead of failing hours into one.
 def check_uhd_tools(args):
     enc = run_child([args.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
     flt = run_child([args.ffmpeg, "-hide_banner", "-filters"], capture_output=True, text=True).stdout
@@ -375,12 +398,16 @@ def check_uhd_tools(args):
     log(f"4K tools OK: libx265 + libvmaf ({VMAF_MODEL}), self-test VMAF {mean:.1f} over {frames} frames")
 
 
+# One 4K job, the same steps as uhd_encode() on the server: free space, download, find the CRF on samples, encode, check the
+# finished file, upload. "kept" and "too-small-gain" are reported without an upload. Local files are always removed.
 def run_uhd(srv, job, args):
     jid, plan = job["id"], job["uhd"]
     src = os.path.join(args.work_dir, f"leanarr-src-{jid}{safe_ext(job['name'])}")
     out = os.path.join(args.work_dir, f"leanarr-out-{jid}.mkv")
     samples = [os.path.join(args.work_dir, f"leanarr-sample-{jid}-{i}.mkv") for i in range(len(plan["samples"]))]
 
+    # Progress for the status page (note) and the server's log (line). Also extends the job's time limit on the server.
+    # If the server does not answer, the encode simply goes on.
     def tell(note=None, line=None):
         if line:
             log(f"job {jid}: {line}")
@@ -391,6 +418,7 @@ def run_uhd(srv, job, args):
 
     keep_awake(True)
     try:
+        # room for the source, the result and the samples, plus 20 GB so the PC itself does not run full
         free = shutil.disk_usage(args.work_dir).free
         if free < job["size"] * 1.8 + 20e9:
             raise RuntimeError(f"not enough space on the worker ({free / 1e9:.0f} GB free in {args.work_dir}, "
@@ -424,6 +452,7 @@ def run_uhd(srv, job, args):
             srv.call("POST", f"/api/worker/report/{jid}", {"result": f"kept: {why} (samples {scores})"})
             log(f"job {jid}: kept ({why})")
             return
+        # stop before the long encode if the samples already show too small a saving
         whole = est + plan["nonvideo"]
         if whole > plan["size"] * (1 - plan["min_saving"]):
             srv.call("POST", f"/api/worker/report/{jid}", {"result": f"too-small-gain: samples say "
@@ -431,6 +460,7 @@ def run_uhd(srv, job, args):
             log(f"job {jid}: too small a saving at CRF {chosen}")
             return
         tell(None, f"4K ENCODE CRF {chosen} (samples VMAF {scores}, expect ~{whole / 1e9:.1f} GB)")
+        # the encode itself; ffmpeg's progress lines become a note every 5 minutes and a log line every 3 hours
         total = max(1, int(plan["duration"] * plan.get("fps", 23.976)))
         t1, last_note, last_line = time.time(), 0, 0
         with open(out + ".err", "w") as err:
@@ -457,6 +487,7 @@ def run_uhd(srv, job, args):
         tell(None, f"encoded in {hours:.1f} h ({total / (hours * 3600):.2f} fps average), "
                    f"{os.path.getsize(out) / 1e9:.1f} GB video - checking quality")
         final = []
+        # measure the finished file at other places than the samples; 1 point of slack below the target
         for i, t in enumerate(plan["checks"]):
             tell(f"4K: final check {i + 1} of {len(plan['checks'])}")
             mean, low, frames = vmaf(args, src, t, length, out, t, f"{jid}-f{i}")
@@ -487,6 +518,9 @@ def run_uhd(srv, job, args):
                 pass
 
 
+# Checks the tools, then asks for jobs forever. After a finished or failed job it asks again at once; it
+# waits (--poll) when there was no job, the server was not reachable or the job was refused.
+# The key may come from the environment. Proven: tests/test_audit_20261209.py WorkerTransport.test_token_not_needed_on_the_command_line.
 def main():
     ap = argparse.ArgumentParser(description="Leanarr remote worker")
     ap.add_argument("--server", required=True, help="e.g. https://leanarr.example.lan (behind an https reverse proxy)")
@@ -530,6 +564,7 @@ def main():
             log(f"server not reachable: {e}")
             status, job = 0, None
         if status == 200 and job:
+            # never trust the answer blindly: see job_problem()
             problem = job_problem(job)
             if problem:   # never run it; report only an id that is a plain number
                 log(f"refused a job from the server: {problem}")
