@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.7] - 2026-12-23
+
+### Fixed
+- Changing the minimum file size now reaches files that are already known, both ways. Files that become big enough are read at the next scan.
+- A video that could not be read once (a passing disk or network problem) is tried again at the next scan instead of being skipped for good.
+- A file with a second name (hard link, common when downloads and library share a disk) is left alone and shown as protected.
+  Shrinking it would use more space, and a torrent may be seeding it under a path Leanarr cannot see. Delete the other copy to
+  free it; this also goes for files that "Release finished seeds" let go.
+- Language settings accept 2- and 3-letter codes for the same language (`ja` and `jpn`, `es` and `spa`). Before, a mismatch could
+  remove the audio tracks you wanted to keep.
+- ffmpeg, mkvmerge and the other tools have a time limit, so one that hangs no longer blocks the queue for ever.
+- A worker shows the server's own message when an upload is refused, instead of a JSON error.
+- A worker cannot use the names `local` and `4K`, which belong to the server's own workers.
+- The local x265 worker no longer repeats an encode at the same quality when the bitrate floor asks for more.
+- On/off settings given as `1`, `yes` or `on` in the environment keep their value when the settings page is saved.
+
+### Security
+- Worker installer: its tests, which run as administrator, use a folder only administrators can write to.
+- The image build checks the exact commit of vmaf and dovi_tool, not only the tag.
+
 ## [0.9.6] - 2026-12-22
 
 ### Fixed
@@ -300,7 +320,8 @@ First public release.
 - Docker image, example Compose file, `.env.example`, MIT license.
 - Project docs (CLAUDE.md, this changelog) and CI (lint, Docker build, secret scan).
 
-[Unreleased]: https://github.com/H0m3Lab/leanarr/compare/v0.9.6...HEAD
+[Unreleased]: https://github.com/H0m3Lab/leanarr/compare/v0.9.7...HEAD
+[0.9.7]: https://github.com/H0m3Lab/leanarr/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/H0m3Lab/leanarr/compare/v0.9.5...v0.9.6
 [0.7.2]: https://github.com/H0m3Lab/leanarr/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/H0m3Lab/leanarr/compare/v0.7.0...v0.7.1

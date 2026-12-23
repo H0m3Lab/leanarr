@@ -42,7 +42,7 @@ param(
 # Any PowerShell error stops the script, so a half-finished step is never built upon.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$InstallerVersion = '0.9.6'   # = VERSION in leanarr.py / leanarr_worker.py (the server serves the installer of its own tag)
+$InstallerVersion = '0.9.7'   # = VERSION in leanarr.py / leanarr_worker.py (the server serves the installer of its own tag)
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $Server = $Server.TrimEnd('/'); $Source = $Source.TrimEnd('/')
 if ($Source -notmatch '^https://') { throw '-Source must be an https:// address.' }
@@ -228,21 +228,27 @@ if (-not (Select-String -Path "$Dir\leanarr_worker.py" -SimpleMatch "VERSION = `
     throw "The worker from $Source/v$ver is not version $ver."
 }
 Write-Host "Worker $ver downloaded from $Source"
+# The tests run as administrator, so their files go to a fresh folder only administrators can write to, not to work*\
+# (LOCAL SERVICE may write there and could have left a link in the way).
+$Test = "$Dir\selftest"
+if (Test-Path $Test) { Remove-Item $Test -Recurse -Force }
+New-Item -ItemType Directory $Test | Out-Null
 if ($Kind -eq 'uhd') {
     # the same check the worker runs at every start: an x265 encode + a VMAF measurement with the 4K model
     $env:LEANARR_WORKER_TOKEN = $Token   # never on a command line (other programs can read those)
-    & $python "$Dir\leanarr_worker.py" --server $Server @httpArg --kind uhd --ffmpeg $ffmpeg --work-dir $Work --selftest
+    & $python -I "$Dir\leanarr_worker.py" --server $Server @httpArg --kind uhd --ffmpeg $ffmpeg --work-dir $Test --selftest
     Remove-Item Env:LEANARR_WORKER_TOKEN
     if ($LASTEXITCODE -ne 0) { throw '4K self-test failed (see the message above).' }
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
     Write-Host ("CPU: {0} ({1} cores / {2} threads)" -f $cpu.Name.Trim(), $cpu.NumberOfCores, $cpu.NumberOfLogicalProcessors)
 }
 if ($Kind -eq 'nvenc') {
-    & $ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=1920x1080:rate=24 -t 2 -c:v hevc_nvenc -preset p7 -cq 24 -y "$Work\nvenc-test.mkv"
+    & $ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=1920x1080:rate=24 -t 2 -c:v hevc_nvenc -preset p7 -cq 24 -y "$Test\nvenc-test.mkv"
     if ($LASTEXITCODE -ne 0) { throw 'NVENC test encode failed (driver too old or GPU busy?).' }
-    Remove-Item "$Work\nvenc-test.mkv" -Force
     Write-Host 'NVENC test encode: OK'
 }
+
+Remove-Item $Test -Recurse -Force
 
 # --- Runner and scheduled task ---
 # 5. runner + scheduled task (LOCAL SERVICE)

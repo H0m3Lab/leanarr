@@ -35,14 +35,16 @@ def child_env():
     return {k: v for k, v in os.environ.items() if k.upper() in CHILD_ENV_KEYS}
 
 
+# A tool that hangs is killed and the job fails, instead of blocking this worker for ever.
 def run_child(cmd, **kw):
+    kw.setdefault("timeout", 7 * 24 * 3600)   # = the longest lease the server allows
     return subprocess.run(cmd, env=child_env(), **kw)
 
 
 def popen_child(cmd, **kw):
     return subprocess.Popen(cmd, env=child_env(), **kw)
 
-VERSION = "0.9.6"
+VERSION = "0.9.7"
 
 
 # --- Log and server connection ---
@@ -144,7 +146,10 @@ class Server:
         r = c.getresponse()
         text = r.read()
         c.close()
-        return r.status, (json.loads(text) if text else {})
+        try:
+            return r.status, (json.loads(text) if text else {})
+        except ValueError:   # a plain-text refusal (404, 409) or a proxy's error page: report it as it is
+            return r.status, {"result": text[:200].decode(errors="replace")}
 
 
 # --- Checks on what the server sends ---
@@ -334,7 +339,7 @@ def keep_awake(on):
 
 
 # Runs ffmpeg at low priority; raises with the end of its error output if it fails.
-def ff(args, cmd, timeout=None, cwd=None):
+def ff(args, cmd, timeout=12 * 3600, cwd=None):   # test clips only: seconds to an hour
     p = run_child([args.ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error"] + cmd, capture_output=True,
                        text=True, timeout=timeout, cwd=cwd, **low_priority())
     if p.returncode != 0:

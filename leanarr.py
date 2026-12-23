@@ -53,14 +53,20 @@ def child_env():
     return {k: v for k, v in os.environ.items() if k.upper() in CHILD_ENV_KEYS}
 
 
+# No child runs for ever: a tool that hangs (a broken file, a share that went away) is killed and the job counts as failed.
+# Longer steps (an x265 encode) pass their own limit. Proven: tests/test_fixes_097.py ChildLimitTest.
+CHILD_LIMIT = 24 * 3600
+
+
 def run_child(cmd, **kw):
+    kw.setdefault("timeout", CHILD_LIMIT)
     return subprocess.run(cmd, env=child_env(), **kw)
 
 
 def popen_child(cmd, **kw):
     return subprocess.Popen(cmd, env=child_env(), **kw)
 
-VERSION = "0.9.6"
+VERSION = "0.9.7"
 
 
 # --- Settings: environment (CONFIG) and the settings page (SETTINGS) ---
@@ -477,6 +483,8 @@ def decide(f, size, path):
     group = ignored_group(path)
     if group:
         return "skip", f"release group {group} is ignored", 0, 0
+    if size < int(S("min_size_mb")) * 1024 * 1024:   # here and not in scan(), so a changed setting reaches known files too
+        return "skip", f"smaller than {S('min_size_mb')} MB", 0, 0
     vcodec, hdr, duration = f["vcodec"], f["hdr"], f["duration"]
     layout_ok = 1 if f["layout_ok"] is None else f["layout_ok"]
     if not vcodec:
@@ -554,9 +562,27 @@ def is_commentary(t):
     return t["comment"] or bool(COMMENTARY.search(t["title"]))
 
 
-# File tags may hold a 2-letter code (en) while the setting holds 3 letters (eng): the start has to match.
+# The same language has several codes: a file may say "jpn" while the setting says "ja". Both sides are brought to one code,
+# because a language that is not recognised would have its tracks removed. For codes not listed here the start decides (af = afr).
+# Proven: tests/test_fixes_097.py LanguageTest.
+LANG_GROUPS = ("en eng", "ja jpn", "es spa", "de ger deu", "fr fre fra", "it ita", "pt por", "nl dut nld", "sv swe", "no nor nob nno nb nn",
+               "da dan", "fi fin", "is ice isl", "pl pol", "cs cze ces", "sk slo slk", "hu hun", "ro rum ron", "bg bul", "el gre ell",
+               "ru rus", "uk ukr", "tr tur", "ar ara", "he heb", "fa per fas", "hi hin", "ta tam", "te tel", "th tha", "vi vie",
+               "id ind", "ms may msa", "ko kor", "zh chi zho", "hr hrv", "sr srp", "sl slv", "et est", "lv lav", "lt lit",
+               "ca cat", "eu baq eus", "gl glg", "cy wel cym", "ga gle", "la lat", "bn ben", "ur urd", "ml mal", "mr mar", "kn kan", "pa pan",
+               "gu guj", "af afr", "be bel", "kk kaz", "uz uzb", "az aze", "sw swa", "am amh", "ne nep", "si sin", "lo lao", "mn mon",
+               "bs bos", "mt mlt", "hy arm hye", "ka geo kat", "mk mac mkd", "sq alb sqi", "km khm", "my bur mya", "tl tgl fil")
+LANG_KEY = {code: g.split()[0] for g in LANG_GROUPS for code in g.split()}
+
+
 def lang_in(lang, wanted):
-    return lang in wanted or (len(lang) == 2 and any(w.startswith(lang) for w in wanted))
+    if lang in ("cmn", "yue") and wanted & {"zh", "chi", "zho"}:   # "Chinese" covers both; Mandarin and Cantonese are not each other
+        return True
+    if lang in ("zh", "chi", "zho") and "cmn" in wanted:
+        return True
+    if lang in LANG_KEY:
+        return LANG_KEY[lang] in {LANG_KEY.get(w, w) for w in wanted}
+    return any(lang == w or (min(len(lang), len(w)) == 2 and (w.startswith(lang) or lang.startswith(w))) for w in wanted if w not in LANG_KEY)
 
 
 def audio_work_enabled():
@@ -637,7 +663,7 @@ def reclassify_all():
                          "where status in ('candidate','skip') and vcodec is not null").fetchall()
         for r in rows:
             # decided by the scan, not by decide(): leave as they are
-            if r["reason"] and r["reason"].startswith(("smaller than", "sample/extras", "probe failed")):
+            if r["reason"] and r["reason"].startswith(("sample/extras", "probe failed", "4K: already re-encoded")):
                 continue
             st, reason, est, uhd = decide(r, r["size"], r["path"])
             c.execute("update files set status=?, reason=?, est_saving=?, uhd=? where path=?", (st, reason, est, uhd, r["path"]))
@@ -698,9 +724,25 @@ def torrent_files():
     return paths
 
 
+# One question for every place that is about to touch a library file. A file with a second name (hard link) is left alone as
+# well: a torrent may use it under a path that is not visible here, and replacing one name would use MORE space, not less.
+# Proven: tests/test_fixes_097.py HardLinkTest.
+HARD_LINKED = "hard-linked (another name for the same file exists; delete that one to free it)"
+
+
+def in_use(path):
+    """None if no torrent uses this file and it has no second name, else the reason. Raises like torrent_files()."""
+    if os.path.normpath(path) in torrent_files():
+        return "used by a torrent"
+    try:
+        return HARD_LINKED if os.stat(path).st_nlink > 1 else None
+    except OSError as e:   # its own words: the callers report every other error as a qBittorrent problem
+        return f"not readable ({e.strerror})"
+
+
 # Removes finished torrents from qBittorrent so their files may be shrunk. Only torrents that are complete, stopped, and on
 # a tracker with a rule in seed_rules.json, once the ratio or the seeding time is reached. The files on disk always stay
-# (deleteFiles=false). (untested) With "Release finished seeds" off it only logs what it would remove.
+# (deleteFiles=false), so a library file that is hard-linked to the download stays protected until that copy is deleted. (untested) With "Release finished seeds" off it only logs what it would remove.
 def release_finished_seeds():
     if not SEED_RULES:   # nothing to check, so an unreachable qBittorrent is no reason to scan again in 5 minutes
         return
@@ -748,8 +790,8 @@ def scan():
                            + " or ".join(["reason like ?"] * len(TRY_AGAIN)).join("()"), [x + "%" for x in TRY_AGAIN]).fetchall():
             st, reason, est, uhd = decide(r, r["size"], r["path"])
             c.execute("update files set status=?, reason=?, est_saving=?, uhd=? where path=?", (st, reason, est, uhd, r["path"]))
-        known = {r["path"]: (r["size"], r["mtime"], r["status"], r["atracks"], r["audio_status"])
-                 for r in c.execute("select path,size,mtime,status,atracks,audio_status from files")}
+        known = {r["path"]: (r["size"], r["mtime"], r["status"], r["atracks"], r["audio_status"], r["reason"] or "", r["vcodec"])
+                 for r in c.execute("select path,size,mtime,status,atracks,audio_status,reason,vcodec from files")}
         # files Leanarr itself wrote: a finished 4K re-encode is still 4K above the floor and must not come back
         own = {r["new_path"]: r["new_size"] for r in c.execute(
             "select new_path, new_size from files where status='done' and new_path is not null")}
@@ -774,21 +816,16 @@ def scan():
                     continue   # Leanarr's own finished file: keep the 'done' record (original size = the saving)
                 # same size and time as last scan = unchanged; results of an earlier attempt then stay as they are
                 same = prev and prev[0] == st.st_size and prev[1] == st.st_mtime
+                # read again although unchanged: a file that could not be read last time (a passing disk or network problem),
+                # and one skipped as too small that is big enough now. Proven: tests/test_fixes_097.py MinSizeTest, ProbeRetryTest
+                if same and prev[2] == "skip" and (prev[5].startswith("probe failed") or (
+                        prev[5].startswith("smaller than") and not prev[6] and st.st_size >= min_bytes)):
+                    same = False
                 if same and prev[2] in ("done", "failed", "too-small-gain", "kept", "working") and prev[3] is not None:
                     continue
                 cols = None
                 if SKIP_PATH.search("/" + os.path.relpath(p, lib)):
                     cols = {"status": "skip", "reason": "sample/extras", "audio_status": "skip", "audio_reason": "sample/extras"}
-                elif st.st_size < min_bytes and not same:
-                    cols = {"status": "skip", "reason": f"smaller than {S('min_size_mb')} MB"}
-                    try:   # small files still count for the audio step (e.g. TV episodes)
-                        f = probe_fields(ffprobe(p))
-                        probed += 1
-                        a_st, a_reason = audio_decide(p, f["atracks"])
-                        cols.update(acodecs=f["acodecs"], atracks=f["atracks"], duration=f["duration"],
-                                    audio_n=f["audio_n"], sub_n=f["sub_n"], audio_status=a_st, audio_reason=a_reason)
-                    except Exception as e:
-                        cols.update(audio_status="skip", audio_reason=f"probe failed: {e}")
                 elif not same:
                     try:
                         f = probe_fields(ffprobe(p))
@@ -800,7 +837,8 @@ def scan():
                         cols = {**f, "status": status, "reason": reason, "est_saving": est, "uhd": uhd, "q_drop": 0,
                                 "audio_status": a_st, "audio_reason": a_reason}
                     except Exception as e:
-                        cols = {"status": "skip", "reason": f"probe failed: {e}"}
+                        cols = {"status": "skip", "reason": f"probe failed: {e}", "audio_status": "skip",
+                                "audio_reason": f"probe failed: {e}"}
                 elif prev[3] is None:
                     # known file from before the audio-track facts existed: read its tracks once
                     try:
@@ -822,10 +860,12 @@ def scan():
                     row = c.execute("select status from files where path=?", (p,)).fetchone()
                     # Seeding protection, both ways: queued files a torrent uses become protected, and protected files that are free
                     # again are decided anew. Without an answer from qBittorrent everything stays protected.
+                    why = ("qBittorrent unreachable" if not qbit_ok else "used by a torrent" if os.path.normpath(p) in protected
+                           else HARD_LINKED if st.st_nlink > 1 else None)
                     if row and row["status"] in ("candidate", "protected"):
-                        if not qbit_ok or os.path.normpath(p) in protected:
+                        if why:
                             c.execute("update files set status='protected', reason=? where path=?",
-                                      ("used by a torrent" if qbit_ok else "qBittorrent unreachable", p))
+                                      (why, p))
                         elif row["status"] == "protected":
                             r = c.execute("select * from files where path=?", (p,)).fetchone()
                             s2, reason2, est2, uhd2 = decide(r, r["size"], r["path"])
@@ -833,9 +873,9 @@ def scan():
                                       (s2, reason2, est2, uhd2, p))
                     arow = c.execute("select path, atracks, audio_status from files where path=?", (p,)).fetchone()
                     if arow and arow["audio_status"] in ("candidate", "protected"):
-                        if not qbit_ok or os.path.normpath(p) in protected:
+                        if why:
                             c.execute("update files set audio_status='protected', audio_reason=? where path=?",
-                                      ("used by a torrent" if qbit_ok else "qBittorrent unreachable", p))
+                                      (why, p))
                         elif arow["audio_status"] == "protected":
                             audio_reclassify(c, [arow])
     with db() as c:
@@ -1001,7 +1041,7 @@ def video_bytes(path):
 
 
 # Proven: tests/test_floor.py FloorTest.test_below_floor_asks_for_lower_cq, test_unmeasurable_result_keeps_original.
-def floor_check(row, out_path):
+def floor_check(row, out_path, who=""):
     """None if the encoded video keeps at least min_share of the original's video bitrate. Else (steps, text):
     how many CQ/CRF steps lower the next try should be (0 = can't go lower: keep the original), and why.
     Both video streams are measured from their packets (exact, independent of audio/subtitles/container)."""
@@ -1017,7 +1057,8 @@ def floor_check(row, out_path):
     got = new_video / orig_video
     want = math.ceil(math.log(share / got) / math.log(FLOOR_STEP_GAIN))
     drop = int(row["q_drop"] or 0)
-    base = max(int(S("nvenc_cq")), int(S("x265_crf")))   # file_q() clamps each encoder at FLOOR_MIN_Q
+    # file_q() clamps each encoder at FLOOR_MIN_Q; this server's own worker uses x265, for a remote one it isn't known here
+    base = int(S("x265_crf")) if who == "local" else max(int(S("nvenc_cq")), int(S("x265_crf")))
     room = max(0, base - drop - FLOOR_MIN_Q)
     steps = min(max(1, want), FLOOR_MAX_STEP, room)
     return steps, f"video {got:.0%} of the original's bitrate, floor {share:.0%}"
@@ -1041,8 +1082,9 @@ def precheck(row):
     if time.time() - st.st_mtime < CONFIG["settle_minutes"] * 60:
         return "skip: too new (settling)"
     try:
-        if os.path.normpath(row["path"]) in torrent_files():
-            return "protected: used by a torrent"
+        why = in_use(row["path"])
+        if why:
+            return f"protected: {why}"
     except Exception as e:
         return f"protected: qBittorrent check failed ({e})"
     return None
@@ -1087,7 +1129,7 @@ def finalize(row, tmp, t0, who):
         problem = verify(row, tmp)
         if problem:
             return problem if problem.startswith("too-small-gain") else f"failed: verify: {problem}"
-        floor = None if row["uhd"] else floor_check(row, tmp)
+        floor = None if row["uhd"] else floor_check(row, tmp, who)
         if floor:
             steps, why = floor
             if not steps:
@@ -1102,8 +1144,9 @@ def finalize(row, tmp, t0, who):
                 return "retry: result not used (the job was handed to another worker meanwhile)"
             return f"retry: {why}; queued again {steps} steps higher quality"
         try:
-            if os.path.normpath(src) in torrent_files():
-                return "protected: became used by a torrent during the encode"
+            why = in_use(src)
+            if why:
+                return f"protected: became {why} during the encode"
         except Exception as e:
             return f"protected: qBittorrent check failed before replace ({e})"
         if os.stat(src).st_mtime != row["mtime"]:
@@ -1138,9 +1181,10 @@ def finalize(row, tmp, t0, who):
         # 3. last checks. Ignored groups are proven: tests/test_ignore_groups.py IgnoreGroupsTest.test_running_job_does_not_replace
         # the copy above takes minutes: check seeding and the original once more, right before the replace
         try:
-            if os.path.normpath(src) in torrent_files():
+            why = in_use(src)
+            if why:
                 os.remove(part)
-                return "protected: became used by a torrent during the copy"
+                return f"protected: became {why} during the copy"
         except Exception as e:
             os.remove(part)
             return f"protected: qBittorrent check failed before replace ({e})"
@@ -1242,12 +1286,16 @@ def local_worker(once=False):
                 tmp = os.path.join(CONFIG["work_dir"], f"local-{row['id']}.mkv")
                 log(f"ENCODE [local x265 crf {file_q('x265_crf', row)} {S('x265_preset')}] {row['path']} ({gb(row['size'])})")
                 t0 = time.time()
-                p = run_child(x265_cmd(row["path"], tmp, row, ffprobe(row["path"])), capture_output=True, text=True)
+                p = run_child(x265_cmd(row["path"], tmp, row, ffprobe(row["path"])), capture_output=True, text=True,
+                              timeout=48 * H)   # as long as the job's lease
                 result = (f"failed: ffmpeg: {p.stderr.strip()[-300:]}" if p.returncode != 0 else finalize(row, tmp, t0, "local"))
                 if os.path.exists(tmp):
                     os.remove(tmp)
         except Exception as e:
             result = f"failed: {e}"
+            left = os.path.join(CONFIG["work_dir"], f"local-{row['id']}.mkv")   # a half encode (time limit, disk full)
+            if os.path.exists(left):
+                os.remove(left)
         record_result(row, result, "local")
 
 
@@ -1340,8 +1388,9 @@ def tidy_file(row):
         if problem:
             return f"failed: verify: {problem}"
         try:
-            if os.path.normpath(src) in torrent_files():
-                return "protected: became used by a torrent meanwhile"
+            why = in_use(src)
+            if why:
+                return f"protected: became {why} meanwhile"
         except Exception as e:
             return f"protected: qBittorrent check failed before replace ({e})"
         st = os.stat(src)
@@ -1401,7 +1450,7 @@ def audio_worker():
 
 # ------------------------------------------------------------------ 4K mode (x265 on this server, quality-checked)
 # --- Small helpers ---
-def run(cmd, timeout=None):
+def run(cmd, timeout=CHILD_LIMIT):
     """Run a command, raise with the end of its error output if it fails."""
     p = run_child(cmd, capture_output=True, text=True, timeout=timeout)
     if p.returncode != 0:
@@ -1610,10 +1659,16 @@ def uhd_assemble(row, video, work):
             ext = popen_child(["nice", "-n", CONFIG["nice"], "ffmpeg", "-hide_banner", "-nostdin", "-v", "error",
                                     "-i", src, "-map", "0:v:0", "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", "-"],
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            dv = run_child(["nice", "-n", CONFIG["nice"], "dovi_tool"] + (["-m", "2"] if dvp == 7 else [])
-                                + ["extract-rpu", "-", "-o", rpu], stdin=ext.stdout, capture_output=True, text=True)
-            ext.stdout.close()
-            ext.wait()
+            try:
+                dv = run_child(["nice", "-n", CONFIG["nice"], "dovi_tool"] + (["-m", "2"] if dvp == 7 else [])
+                               + ["extract-rpu", "-", "-o", rpu], stdin=ext.stdout, capture_output=True, text=True)
+            finally:   # also when dovi_tool ran into its time limit: ffmpeg would wait on the full pipe for ever
+                ext.stdout.close()
+                try:
+                    ext.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    ext.kill()
+                    ext.wait()
             if dv.returncode != 0 or not os.path.exists(rpu):
                 return None, f"failed: dovi_tool extract-rpu: {(dv.stderr or dv.stdout).strip()[-200:]}"
             run(["nice", "-n", CONFIG["nice"], "ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", video,
@@ -1667,7 +1722,7 @@ def uhd_encode(row):
             return f"skip: not enough scratch space ({gb(free)} free)"
         log(f"4K ENCODE CRF {crf} (samples VMAF {scores}, expect ~{gb(est + plan['nonvideo'])}): {src}")
         run(["nice", "-n", CONFIG["nice"], "ffmpeg", "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", src,
-             "-map", "0:v:0"] + uhd_video_args(crf, plan) + ["-f", "matroska", video])
+             "-map", "0:v:0"] + uhd_video_args(crf, plan) + ["-f", "matroska", video], timeout=14 * 24 * H)
         # quality check of the finished picture, at points the samples did not cover
         final = []
         for i, t in enumerate(plan["checks"]):
@@ -1773,6 +1828,8 @@ def worker_seen(name, kind, version, addr, note):
 
 def claim(worker_name, kind, version=""):
     """Give a remote worker the next job (after the pre-checks), or None."""
+    if worker_name in ("local", "4K"):   # the server's own two workers use these names: their running jobs would be taken over
+        return None, f"the worker name {worker_name!r} is taken by the server itself; start the worker with another --name"
     # a worker only asks when it has nothing running -> anything still 'working' for it was lost
     # (outage, reboot, crash): put it back in the queue instead of waiting for the lease to run out
     with db() as c:
@@ -1922,7 +1979,7 @@ def settings_page(msg=""):
             ctl = f"<select name='{key}'>" + "".join(f"<option{' selected' if o == val else ''}>{o}</option>" for o in kind) + "</select>"
         elif kind == "bool":
             ctl = (f"<input type='hidden' name='{key}' value='false'><label><input type='checkbox' name='{key}' value='true'"
-                   f"{' checked' if str(val).lower() == 'true' else ''}> on</label>")
+                   f"{' checked' if S_bool(key) else ''}> on</label>")
         else:
             ctl = f"<input type='text' name='{key}' value='{html.escape(str(val))}'>"
         warn = " style='border-color:var(--warn)'" if key == "qbit_protection" else ""
@@ -1938,6 +1995,8 @@ def settings_page(msg=""):
 def worker_setup_page(host):
     """Step-by-step page to open on the GPU PC: one command to copy into an admin terminal."""
     plain_http = not CONFIG["worker_url"].startswith("https://")
+    # the address goes into a PowerShell command: only what a host name and port can hold
+    host = re.sub(r"[^A-Za-z0-9.:\[\]_-]", "", host)
     server = f"http://{host}" if plain_http else CONFIG["worker_url"]
     if not CONFIG["worker_token"]:
         return page("Add a GPU worker", "<h1>Add a GPU worker</h1><div class='warn'>Remote workers are off: "
@@ -2640,6 +2699,7 @@ def main():
         reset_login()
         print("Web login removed. The next person to open the page creates a new one.")
         return
+    reclassify_all()   # settings changed in the environment since the last start
     log(f"Leanarr {VERSION} starting: mode={S('mode')} libraries={CONFIG['libraries']} local={S('local_worker')} "
         f"window={S('window')} remote={'on' if CONFIG['worker_token'] else 'off'} qbit_protection={S('qbit_protection')}")
     for key in ("window", "remote_window", "dolby_window", "uhd_window"):

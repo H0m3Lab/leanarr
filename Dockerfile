@@ -1,7 +1,7 @@
 # Leanarr - seed-aware library shrinker (by H0m3Lab)
 # Builds the server image. Used by docker-compose.example.yml and by CI (build only).
 # At run time it writes to /config (database), /work (temporary encodes) and the media folders, nothing under /app.
-# Two helpers for the 4K mode are built from their official sources at pinned tags:
+# Two helpers for the 4K mode are built from their official sources. A tag can be moved, so the commit behind it is checked too:
 #   vmaf      (Netflix) - picture-quality meter: a 4K result is kept only if it scores high enough
 #   dovi_tool (quietvoid) - keeps Dolby Vision metadata across a re-encode
 # --- Build stage: vmaf (static, so only the program and the 4K model are copied over) ---
@@ -9,6 +9,7 @@ FROM debian:trixie-slim AS vmaf
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git build-essential meson ninja-build nasm xxd \
  && git clone --depth 1 --branch v3.2.1 https://github.com/Netflix/vmaf /src \
+ && test "$(git -C /src rev-parse HEAD)" = f85a853692a8c730d0270cd733c8bb30b5b93b7c \
  && cd /src/libvmaf \
  && meson setup build --buildtype release -Ddefault_library=static -Dbuilt_in_models=true \
       -Denable_tests=false -Denable_docs=false \
@@ -21,6 +22,7 @@ FROM rust:1-slim-trixie AS dovi
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git pkg-config libfontconfig-dev \
  && git clone --depth 1 --branch 2.3.4 https://github.com/quietvoid/dovi_tool /src \
+ && test "$(git -C /src rev-parse HEAD)" = 614c816b6446dcd1dbaf433403d499a6026fbb5a \
  && cd /src && cargo build --release --locked \
  && install -D target/release/dovi_tool /out/dovi_tool
 
